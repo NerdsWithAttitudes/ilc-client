@@ -27,7 +27,7 @@ Target model:
 
 ```text
 shape + flattened integer/fixed-point payload + declared scale/budget
--> existing server /chart/encrypt
+-> existing server /mets/encrypt
 -> ciphertext body + opaque handle + tensor metadata
 ```
 
@@ -47,12 +47,12 @@ Canonical route policy:
 
 Preferred canonical routes:
 
-- server: `/chart/encrypt`
-- server: `/chart/decrypt`
+- server: `/mets/encrypt`
+- server: `/mets/decrypt`
 
 Expected request/response contracts:
 
-- public chart context;
+- public METS context;
 - payload `shape`;
 - flattened `payload`;
 - declared `scale_bits` and/or `budget_log2`;
@@ -61,7 +61,7 @@ Expected request/response contracts:
 
 Implementation rules:
 
-- Reuse the existing chart encrypt/decrypt route ownership and internals for
+- Reuse the existing METS encrypt/decrypt route ownership and internals for
   the flattened payload.
 - Treat missing shape as a flat payload with shape `[payload.len()]`.
 - Validate `product(shape) == payload.len()`.
@@ -81,7 +81,7 @@ Validation gates:
 - tensor round-trip for vectors, matrices, and rank-3 tensors;
 - shape mismatch rejects before encryption;
 - decrypted payload preserves original shape and scale metadata;
-- scalar/vector `/chart/encrypt` behavior remains valid under the generalized
+- scalar/vector `/mets/encrypt` behavior remains valid under the generalized
   shaped-payload contract;
 - executable benchmark can use shaped-payload encryption for non-data tensors
   without adding server knowledge of executable programs.
@@ -109,10 +109,10 @@ Required end-state workflow:
 
 ```text
 client encodes PlainProgram as graph/tensor payloads
--> server /chart/encrypt encrypts program payloads with the same context as the data
--> server /chart/encrypt encrypts input tensors
+-> server /mets/encrypt encrypts program payloads with the same context as the data
+-> server /mets/encrypt encrypts input tensors
 -> client/WASM executes encrypted program over encrypted inputs
--> server /chart/decrypt decrypts encrypted outputs
+-> server /mets/decrypt decrypts encrypted outputs
 ```
 
 Server responsibilities:
@@ -132,10 +132,10 @@ Server non-responsibilities:
 Client/WASM responsibilities:
 
 - deterministic `PlainProgram` to graph/tensor encoding;
-- encryption orchestration using ordinary server `/chart/encrypt`;
+- encryption orchestration using ordinary server `/mets/encrypt`;
 - local ciphertext-domain `add`, `mul`, and `gemm`;
 - encrypted-program execution over encrypted inputs;
-- output orchestration using ordinary server `/chart/decrypt`;
+- output orchestration using ordinary server `/mets/decrypt`;
 - no setup, encrypt, decrypt, auth, or secret-metric handling in the WASM
   evaluator artifact.
 
@@ -155,7 +155,7 @@ Client-side executable engineering procedure:
 
 2. Program encryption
 - `ILCProvider.encrypt_program` encodes `PlainProgram` locally.
-- It calls ordinary server `/chart/encrypt` for each program tensor using the
+- It calls ordinary server `/mets/encrypt` for each program tensor using the
   same `public_context` as input-data encryption.
 - It returns an `EncryptedGraphProgram[ILCEncryptedTensor]` containing
   encrypted program tensors and public execution dimensions.
@@ -212,8 +212,8 @@ Follow-up work:
 - Preserve the existing encrypted graph artifact and program tensor encoding;
   only the ILC execution hooks are incomplete.
 - Use only `ILCClient` homomorphic operations during execution.
-- Use `ILCServer` only for existing shaped `/chart/encrypt` and
-  `/chart/decrypt` calls at the encryption/decryption boundary.
+- Use `ILCServer` only for existing shaped `/mets/encrypt` and
+  `/mets/decrypt` calls at the encryption/decryption boundary.
 - Do not add Rust backend routes, server API endpoints, server-side executable
   types, setup/decrypt logic in the evaluator, or server-visible DAG data.
 - Fail closed until ILC decrypts the same encrypted-selector smoke workloads as

@@ -56,7 +56,7 @@ class ILCServer(Library):
         }
         if payload_budget_log2 is not None:
             body["payload_budget_log2"] = payload_budget_log2
-        return self._post("/chart/setup", body)
+        return self._post("/mets/setup", body)
 
     def encrypt(
         self,
@@ -74,7 +74,7 @@ class ILCServer(Library):
             body["shape"] = shape
         if budget_log2 is not None:
             body["budget_log2"] = budget_log2
-        return self._post("/chart/encrypt", body)
+        return self._post("/mets/encrypt", body)
 
     def decrypt(
         self,
@@ -86,7 +86,7 @@ class ILCServer(Library):
         if handle is None:
             raise ValueError("decrypt requires handle")
         return self._post(
-            "/chart/decrypt",
+            "/mets/decrypt",
             {
                 "public_context": public_context,
                 "ciphertext": ciphertext,
@@ -102,7 +102,7 @@ class ILCServer(Library):
         input_handles: list[dict[str, Any]],
     ) -> object:
         return self._post(
-            "/chart/record_eval",
+            "/mets/record_eval",
             {
                 "public_context": public_context,
                 "op": op,
@@ -148,7 +148,7 @@ class ILCClient(Library):
         rhs_ciphertext: dict[str, Any],
     ) -> object:
         return self._get(
-            "/chart/add",
+            "/mets/add",
             {
                 "public_context": public_context,
                 "lhs_ciphertext": lhs_ciphertext,
@@ -169,7 +169,7 @@ class ILCClient(Library):
     ) -> object:
         if lhs_approx is not None:
             return self._get(
-                "/chart/approx/mul",
+                "/mets/approx/mul",
                 {
                     "public_context": public_context,
                     "lhs_approx": lhs_approx,
@@ -178,7 +178,7 @@ class ILCClient(Library):
                 },
             )
         return self._get(
-            "/chart/exact/mul",
+            "/mets/exact/mul",
             {
                 "public_context": public_context,
                 "lhs_ciphertext": lhs_ciphertext,
@@ -200,7 +200,7 @@ class ILCClient(Library):
     ) -> object:
         if lhs_approx is not None:
             return self._get(
-                "/chart/approx/gemm",
+                "/mets/approx/gemm",
                 {
                     "public_context": public_context,
                     "lhs_approx": lhs_approx,
@@ -209,7 +209,7 @@ class ILCClient(Library):
                 },
             )
         return self._get(
-            "/chart/exact/gemm",
+            "/mets/exact/gemm",
             {
                 "public_context": public_context,
                 "lhs_ciphertext": lhs_ciphertext,

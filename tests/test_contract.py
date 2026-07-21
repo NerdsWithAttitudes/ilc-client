@@ -249,7 +249,7 @@ class ContractTests(unittest.TestCase):
             rhs_ciphertext=rhs,
         )
 
-        self.assertEqual(op.path, f"{DEFAULT_CLIENT_LIBRARY_ROOT}/chart/add")
+        self.assertEqual(op.path, f"{DEFAULT_CLIENT_LIBRARY_ROOT}/mets/add")
         self.assertEqual(op.body["public_context"], public_context)
         self.assertEqual(op.body["rhs_ciphertext"], rhs)
         self.assertNotIn("context", op.body)
@@ -274,8 +274,8 @@ class ContractTests(unittest.TestCase):
             witness=witness,
         )
 
-        self.assertEqual(mul.path, f"{DEFAULT_CLIENT_LIBRARY_ROOT}/chart/exact/mul")
-        self.assertEqual(gemm.path, f"{DEFAULT_CLIENT_LIBRARY_ROOT}/chart/exact/gemm")
+        self.assertEqual(mul.path, f"{DEFAULT_CLIENT_LIBRARY_ROOT}/mets/exact/mul")
+        self.assertEqual(gemm.path, f"{DEFAULT_CLIENT_LIBRARY_ROOT}/mets/exact/gemm")
         self.assertEqual(mul.body["public_context"], public_context)
         self.assertEqual(mul.body["lhs_ciphertext"], lhs)
         self.assertEqual(gemm.body["witness"], witness)
@@ -289,7 +289,7 @@ class ContractTests(unittest.TestCase):
             shape=[3, 1],
             budget_log2=20,
         )
-        self.assertEqual(op.path, f"{DEFAULT_SERVER_LIBRARY_ROOT}/chart/encrypt")
+        self.assertEqual(op.path, f"{DEFAULT_SERVER_LIBRARY_ROOT}/mets/encrypt")
         self.assertEqual(op.body["public_context"], public_context)
         self.assertEqual(op.body["payload"], [1, 2, 3])
         self.assertEqual(op.body["shape"], [3, 1])

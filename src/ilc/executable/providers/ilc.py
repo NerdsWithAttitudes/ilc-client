@@ -10,7 +10,6 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-import tinychain as tc
 from tinychain.uri import URI
 
 from ...config import (
@@ -28,6 +27,7 @@ from ...config import (
 )
 from ...library import ILCClient, ILCServer
 from ...runtime import build_local_kernel, wasm_install
+from ...runtime import backend_context, execute_route
 from ..errors import (
     ProviderConfigurationError,
     UnsupportedOperationError,
@@ -296,12 +296,8 @@ class ILCProvider:
 
     def _execute(self, op: Any) -> Any:
         try:
-            if self._kernel is not None:
-                with tc.backend(self._kernel, bearer_token=self._bearer_token):
-                    return tc.execute(op)
-            if self._bearer_token:
-                return tc.execute(op, bearer_token=self._bearer_token)
-            return tc.execute(op)
+            with backend_context(self._kernel, bearer_token=self._bearer_token):
+                return execute_route(op)
         except Exception as exc:
             raise ProviderConfigurationError(f"ILC execution failed: {exc}") from exc
 

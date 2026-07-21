@@ -56,7 +56,7 @@ and the same public context for representative operations.
 
 ### Operation Dependency Matrix
 
-- `setup`: server-side; derives metric/chart state from public parameters and
+- `setup`: server-side; derives METS context state from public parameters and
   server-held secret state.
 - `encrypt`: server-side; requires `public_context`, shaped plaintext payload,
   and optional budget.
@@ -69,11 +69,11 @@ and the same public context for representative operations.
 - `gemm`: local evaluator-side; requires `public_context`, representative
   ciphertexts, and a planned witness for currently deployed ILC routes.
 
-Canonical public route methods use the `/chart/...` route family:
+Canonical public route methods use the `/mets/...` route family:
 
-- server: `/chart/setup`, `/chart/encrypt`, `/chart/decrypt`, `/chart/record_eval`
-- client: `/chart/add`, `/chart/exact/mul`, `/chart/exact/gemm`,
-  `/chart/approx/mul`, `/chart/approx/gemm`
+- server: `/mets/setup`, `/mets/encrypt`, `/mets/decrypt`, `/mets/record_eval`
+- client: `/mets/add`, `/mets/exact/mul`, `/mets/exact/gemm`,
+  `/mets/approx/mul`, `/mets/approx/gemm`
 
 ### Reviewer Walkthrough
 
@@ -277,8 +277,8 @@ edges. Encrypted selectors choose candidate dataflow terms homomorphically.
 | `ilc` | Yes | No | Graph encryption implemented; execution fail-closed pending local selector scaling |
 | `plaintext` | No | Yes | Reference baseline only |
 
-For ILC, the server boundary remains setup plus shaped `/chart/encrypt` and
-`/chart/decrypt`. Program encoding and executable-graph evaluation are client
+For ILC, the server boundary remains setup plus shaped `/mets/encrypt` and
+`/mets/decrypt`. Program encoding and executable-graph evaluation are client
 responsibilities.
 
 TFHE is intentionally not included in the executable-encryption benchmark
@@ -346,14 +346,14 @@ benchmark smoke runs only when the live-smoke gate is enabled.
 The ILC tensor provider is a live integration adapter over the canonical
 deployed ILC route contract. ILC executable-program encryption now constructs
 the same `EncryptedGraphProgram[ILCEncryptedTensor]` artifact as CKKS, using
-the existing shaped `/chart/encrypt` route for graph tensors. ILC encrypted
+the existing shaped `/mets/encrypt` route for graph tensors. ILC encrypted
 execution is fail-closed until `ILCClient` supports the local witness-free
 encrypted selector-scaling primitive required by the shared encrypted-selector
 interpreter; this avoids falling back to plaintext-graph execution for an
 executable-encryption claim. The planned ILC execution path remains entirely
 client-side: execute the shared encrypted graph over encrypted program tensors
 and encrypted data using `ILCClient` homomorphic operations, then decrypt final
-outputs with the existing shaped `/chart/decrypt` route. It requires no
+outputs with the existing shaped `/mets/decrypt` route. It requires no
 additional Rust backend or server API changes. The benchmark snapshot above
 records CKKS numbers only. Add separate ILC benchmark results when a specific
 deployed ILC implementation is being evaluated.

@@ -12,7 +12,7 @@ from .library import ILCClient
 _CONTEXT_ID = [1] * 16
 _KEY_ID = [2] * 16
 _PARAMS_ID = [3] * 16
-_CHART_ID = [4] * 16
+_METS_ID = [4] * 16
 _MODULI = [17, 19]
 
 
@@ -81,10 +81,10 @@ def _public_context() -> dict[str, Any]:
         "moduli": _MODULI,
         "payload_dims": 2,
         "representative_dims": 2,
-        "chart_id": _CHART_ID,
+        "mets_id": _METS_ID,
         "metric_view": {
             "metric_commitment": [5] * 32,
-            "chart_id": _CHART_ID,
+            "mets_id": _METS_ID,
             "dimension": 2,
             "distortion_bound_ppm": 10_000,
             "leakage": {
@@ -105,7 +105,7 @@ def _ciphertext(value: int) -> dict[str, Any]:
         "context_id": _CONTEXT_ID,
         "key_id": _KEY_ID,
         "params_id": _PARAMS_ID,
-        "chart_id": _CHART_ID,
+        "mets_id": _METS_ID,
         "shape": [2],
         "budget_log2": 1,
         "max_budget_log2": None,

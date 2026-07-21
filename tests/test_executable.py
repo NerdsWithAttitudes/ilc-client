@@ -295,7 +295,7 @@ def test_ilc_provider_uses_public_routes(monkeypatch: pytest.MonkeyPatch) -> Non
 
     def fake_execute(op: Any, **_: Any) -> Any:
         calls.append((op.method, op.path, dict(op.body)))
-        if op.path.endswith("/chart/setup"):
+        if op.path.endswith("/mets/setup"):
             return {
                 "body": {
                     "RepresentativeSetup": {
@@ -306,7 +306,7 @@ def test_ilc_provider_uses_public_routes(monkeypatch: pytest.MonkeyPatch) -> Non
                     }
                 }
             }
-        if op.path.endswith("/chart/encrypt"):
+        if op.path.endswith("/mets/encrypt"):
             return {
                 "body": {
                     "RepresentativeEncrypt": {
@@ -315,9 +315,9 @@ def test_ilc_provider_uses_public_routes(monkeypatch: pytest.MonkeyPatch) -> Non
                     }
                 }
             }
-        if op.path.endswith("/chart/decrypt"):
+        if op.path.endswith("/mets/decrypt"):
             return {"body": {"RepresentativeDecrypt": {"values": [16, 32]}}}
-        if op.path.endswith("/chart/add"):
+        if op.path.endswith("/mets/add"):
             return {"result": [3.0, 4.0]}
         raise AssertionError(f"unexpected op {op.path}")
 
@@ -345,10 +345,10 @@ def test_ilc_provider_uses_public_routes(monkeypatch: pytest.MonkeyPatch) -> Non
     provider.decrypt_tensor(lhs)
 
     paths = [path for _, path, _ in calls]
-    assert any(path.endswith("/chart/setup") for path in paths)
-    assert any(path.endswith("/chart/encrypt") for path in paths)
-    assert any(path.endswith("/chart/add") for path in paths)
-    assert any(path.endswith("/chart/decrypt") for path in paths)
+    assert any(path.endswith("/mets/setup") for path in paths)
+    assert any(path.endswith("/mets/encrypt") for path in paths)
+    assert any(path.endswith("/mets/add") for path in paths)
+    assert any(path.endswith("/mets/decrypt") for path in paths)
 
 
 def test_ilc_provider_from_environment_installs_local_wasm(
