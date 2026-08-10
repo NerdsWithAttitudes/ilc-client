@@ -27,6 +27,7 @@ class ProgramOp(Enum):
     ADD = "ADD"
     MUL = "MUL"
     GEMM = "GEMM"
+    SELECT = "SELECT"
 
 
 def frozen_attrs(value: object) -> object:
@@ -114,7 +115,7 @@ class PlainProgram:
     def _validate_shapes(self) -> None:
         shapes: dict[str, tuple[int, ...]] = {}
         for node in self.nodes:
-            if node.op in (ProgramOp.ADD, ProgramOp.MUL):
+            if node.op in (ProgramOp.ADD, ProgramOp.MUL, ProgramOp.SELECT):
                 if len(node.inputs) != 2:
                     raise ProgramValidationError(f"{node.op.name} node {node.id!r} needs 2 inputs")
                 lhs_shape = shapes[node.inputs[0]]
@@ -124,21 +125,40 @@ class PlainProgram:
                         f"{node.op.name} node {node.id!r} shape mismatch: "
                         f"{lhs_shape}, {rhs_shape} -> {node.output_shape}"
                     )
+                if node.op == ProgramOp.SELECT and not isinstance(
+                    node.attrs.get("branch"), bool
+                ):
+                    raise ProgramValidationError(
+                        f"SELECT node {node.id!r} requires a boolean 'branch' attribute"
+                    )
             elif node.op == ProgramOp.GEMM:
                 if len(node.inputs) != 2:
                     raise ProgramValidationError(f"GEMM node {node.id!r} needs 2 inputs")
                 lhs_shape = shapes[node.inputs[0]]
                 rhs_shape = shapes[node.inputs[1]]
-                if len(lhs_shape) != 2 or len(rhs_shape) != 2 or lhs_shape[1] != rhs_shape[0]:
+                expected = gemm_output_shape(lhs_shape, rhs_shape)
+                if expected is None:
                     raise ProgramValidationError(
-                        f"GEMM node {node.id!r} requires (m,k) @ (k,n), got {lhs_shape} @ {rhs_shape}"
+                        f"GEMM node {node.id!r} requires compatible rank-2/rank-3 tensors, "
+                        f"got {lhs_shape} @ {rhs_shape}"
                     )
-                expected = (lhs_shape[0], rhs_shape[1])
                 if node.output_shape != expected:
                     raise ProgramValidationError(
                         f"GEMM node {node.id!r} output {node.output_shape} != {expected}"
                     )
             shapes[node.id] = node.output_shape
+
+
+def gemm_output_shape(
+    lhs: tuple[int, ...], rhs: tuple[int, ...]
+) -> tuple[int, ...] | None:
+    if len(lhs) not in {2, 3} or len(rhs) not in {2, 3}:
+        return None
+    lhs_batch, rows, inner = (1, lhs[0], lhs[1]) if len(lhs) == 2 else lhs
+    rhs_batch, rhs_inner, cols = (1, rhs[0], rhs[1]) if len(rhs) == 2 else rhs
+    if inner != rhs_inner or (lhs_batch != rhs_batch and lhs_batch != 1 and rhs_batch != 1):
+        return None
+    return (max(lhs_batch, rhs_batch), rows, cols) if len(lhs) == 3 or len(rhs) == 3 else (rows, cols)
 
 
 @runtime_checkable
@@ -161,3 +181,18 @@ class EncryptedProgram(Protocol):
     def representation_type(self) -> str:
         ...
 
+    @property
+    def input_ids(self) -> tuple[str, ...]:
+        ...
+
+    @property
+    def output_ids(self) -> tuple[str, ...]:
+        ...
+
+    @property
+    def input_shapes(self) -> tuple[tuple[int, ...], ...]:
+        ...
+
+    @property
+    def output_shapes(self) -> tuple[tuple[int, ...], ...]:
+        ...

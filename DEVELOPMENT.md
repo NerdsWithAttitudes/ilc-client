@@ -28,30 +28,18 @@ Use this when a local or private ILC server is available:
 ILC_INTEGRATION_SERVER=http://127.0.0.1:8700 ./scripts/integration_smoke.sh
 ```
 
-## Parent-repo local live-smoke parity
+## Prebuilt WASM integration
 
-When working from the private parent `ilc` repository, prefer the parent smoke
-script for end-to-end local reproduction of the GitHub `Live ABC Smoke` job:
+This repository consumes a prebuilt evaluator WASM artifact; it does not contain
+the source code or toolchain needed to compile one. Provision the artifact with
+`ILC_WASM_PATH` (or place it at the ignored default path
+`artifacts/cipher_wasm.wasm`) and set `ILC_CLIENT_WASM_SHA256` to verify it before
+installation. Artifact compilation and publication occur outside this
+repository.
 
-```bash
-cd /path/to/ilc
-bash ci/run_ilc_wasm_python_smoke.sh
-```
-
-That script supplies the inputs which are normally GitHub repository
-variables/secrets:
-
-- builds `target/wasm32-unknown-unknown/release/examples/cipher_wasm.wasm`;
-- starts a local `ilc-http-server`;
-- reads the test identity from `ilc-server/auth.example.toml`;
-- mints a runtime bearer token and a separate client-library install token;
-- exports `TC_BEARER_TOKEN`, `TC_INSTALL_BEARER_TOKEN`, `TC_TOKEN_HOST`,
-  `TC_ACTOR_ID`, and `TC_PUBLIC_KEY_B64`;
-- runs `ilc-client-public/examples/abc.py` against the local server.
-
-Use this path to reproduce token, WASM-install, route, and local-kernel issues
-before updating public GitHub secrets. Running `scripts/ci_live_smoke.sh` from
-this public repo still requires those values to be provided explicitly.
+The public `scripts/ci_live_smoke.sh` script validates a provisioned artifact
+against a configured service. It does not build the artifact or start the
+service.
 
 ## GitHub Actions live integration check
 
@@ -146,19 +134,21 @@ public missing-dependency error when OpenFHE is unavailable:
 Use `repeat=1` only as a smoke check. For reportable benchmark numbers, run a
 larger repeat count and archive the JSON/CSV output outside Git.
 
-ILC executable benchmark checks require the same live credentials and local
-WASM prerequisites as the ABC smoke:
+ILC executable benchmark checks require the same externally provisioned WASM,
+live service, credentials, and opaque provider configuration as the ABC smoke:
 
 ```bash
-./scripts/ci_preflight.sh
-./scripts/executable_benchmark_smoke.sh
+ILC_OFFLINE_CONFIG_JSON='<deployment-provided JSON>' \
+./.venv/bin/python -m ilc.executable.benchmark \
+  --workload add_chain \
+  --provider ilc \
+  --allow-experimental-ilc \
+  --repeat 1 \
+  --output-format json
 ```
 
-By default this runs `mnist_linear_v1_b1` with `provider=ckks`, because CKKS is
-the implemented executable-encryption backend. Override with
-`ILC_EXECUTABLE_WORKLOAD`, `ILC_EXECUTABLE_PROVIDER`, or
-`ILC_EXECUTABLE_REPEAT`. The ILC executable provider remains fail-closed until
-local encrypted selector scaling is implemented.
+Use `repeat=1` only as a smoke check. Store reportable output under the ignored
+`benchmark-results/` directory or another external results archive.
 
 ## Scope reminder
 

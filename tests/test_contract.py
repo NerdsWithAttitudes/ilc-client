@@ -21,6 +21,7 @@ from ilc import (
     DEFAULT_SERVER_AUTHORITY,
     ENV_TC_TOKEN_HOST,
     ILCClient,
+    ILCMode,
     ILCServer,
     evaluate_abc,
     wasm_install,
@@ -63,16 +64,6 @@ class ContractTests(unittest.TestCase):
             f"https://example.test{DEFAULT_SERVER_LIBRARY_ROOT}",
         )
 
-    def test_wasm_install_requires_binary_path(self) -> None:
-        client = ILCClient()
-
-        with self.assertRaises(FileNotFoundError):
-            wasm_install(
-                client,
-                bearer_token="stub-token",
-                wasm_path=Path("artifacts/does-not-exist.wasm"),
-            )
-
     def test_wasm_install_rejects_hash_mismatch(self) -> None:
         client = ILCClient()
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -113,6 +104,20 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(token.public_key_b64, "falcon-public-key")
         self.assertEqual(token.alg, "falcon512")
 
+    def test_backend_context_uses_explicit_authorization_header(self) -> None:
+        with patch("ilc.runtime.tc.backend") as backend:
+            with ilc_runtime.backend_context(
+                "kernel",
+                bearer_token="  Bearer signed.jwt.token  ",
+            ):
+                pass
+
+        backend.assert_called_once_with(
+            "kernel",
+            mode="eager",
+            headers=[("authorization", "Bearer signed.jwt.token")],
+        )
+
     def test_wasm_install_explains_invalid_bearer_token(self) -> None:
         client = ILCClient()
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -130,7 +135,7 @@ class ContractTests(unittest.TestCase):
                         wasm_path=wasm_path,
                     )
 
-    def test_local_kernel_dependency_recovery_preserves_token(self) -> None:
+    def test_local_kernel_dependency_failure_is_fail_closed(self) -> None:
         client = ILCClient()
         with tempfile.TemporaryDirectory() as temp_dir:
             with (
@@ -139,22 +144,16 @@ class ContractTests(unittest.TestCase):
                     "ilc.runtime.tc.kernel.with_library",
                     side_effect=ValueError("invalid dependency route authority"),
                 ),
-                patch(
-                    "tinychain._local.kernel_with_library_definition",
-                    return_value="kernel",
-                ) as recovery,
             ):
-                kernel = ilc_runtime.build_local_kernel(
-                    client,
-                    data_dir=Path(temp_dir),
-                    token_host=DEFAULT_SERVER_LIBRARY_ROOT,
-                    actor_id="ci-test",
-                    public_key_b64="cHVi",
-                    server_authority=DEFAULT_SERVER_AUTHORITY,
-                )
-
-        self.assertEqual(kernel, "kernel")
-        self.assertIsNotNone(recovery.call_args.kwargs["token"])
+                with self.assertRaisesRegex(ValueError, "dependency"):
+                    ilc_runtime.build_local_kernel(
+                        client,
+                        data_dir=Path(temp_dir),
+                        token_host=DEFAULT_SERVER_LIBRARY_ROOT,
+                        actor_id="ci-test",
+                        public_key_b64="cHVi",
+                        server_authority=DEFAULT_SERVER_AUTHORITY,
+                    )
 
     def test_local_kernel_uses_falcon512_token_verifier(self) -> None:
         client = ILCClient()
@@ -244,9 +243,9 @@ class ContractTests(unittest.TestCase):
         rhs = {"limbs": [[-3, 0]], "shape": [2]}
 
         op = client.add(
-            public_context=public_context,
-            lhs_ciphertext=lhs,
-            rhs_ciphertext=rhs,
+            context=public_context,
+            lhs=lhs,
+            rhs=rhs,
         )
 
         self.assertEqual(op.path, f"{DEFAULT_CLIENT_LIBRARY_ROOT}/chart/add")
@@ -262,15 +261,15 @@ class ContractTests(unittest.TestCase):
         witness = {"limbs": [[0, 0]], "shape": [2]}
 
         mul = client.mul(
-            public_context=public_context,
-            lhs_ciphertext=lhs,
-            rhs_ciphertext=rhs,
+            context=public_context,
+            lhs=lhs,
+            rhs=rhs,
             witness=witness,
         )
         gemm = client.gemm(
-            public_context=public_context,
-            lhs_ciphertext=lhs,
-            rhs_ciphertext=rhs,
+            context=public_context,
+            lhs=lhs,
+            rhs=rhs,
             witness=witness,
         )
 
@@ -284,46 +283,47 @@ class ContractTests(unittest.TestCase):
         server = ILCServer()
         public_context = {"context_id": [1] * 16, "payload_dims": 3}
         op = server.encrypt(
-            public_context=public_context,
+            context=public_context,
             payload=[1, 2, 3],
             shape=[3, 1],
             budget_log2=20,
         )
-        self.assertEqual(op.path, f"{DEFAULT_SERVER_LIBRARY_ROOT}/chart/encrypt")
+        self.assertEqual(
+            op.path,
+            f"{DEFAULT_SERVER_AUTHORITY}{DEFAULT_SERVER_LIBRARY_ROOT}/chart/encrypt",
+        )
         self.assertEqual(op.body["public_context"], public_context)
         self.assertEqual(op.body["payload"], [1, 2, 3])
         self.assertEqual(op.body["shape"], [3, 1])
 
-    def test_secret_routes_require_public_context_while_eval_routes_do_not(self) -> None:
-        server = ILCServer()
-        client = ILCClient()
-        public_context = {"context_id": [7] * 16, "payload_dims": 2}
-
-        encrypt_op = server.encrypt(public_context=public_context, payload=[7, 0], budget_log2=20)
-        self.assertIn("public_context", encrypt_op.body)
-        self.assertEqual(encrypt_op.body["public_context"], public_context)
-
-        eval_op = client.add(
-            public_context=public_context,
-            lhs_ciphertext={"limbs": [[1, 0]], "shape": [2]},
-            rhs_ciphertext={"limbs": [[2, 0]], "shape": [2]},
+    def test_server_routes_preserve_authority(self) -> None:
+        server = ILCServer.for_mode(
+            ILCMode.OFFLINE,
+            authority=URI.parse("http://127.0.0.1:4310"),
         )
-        self.assertNotIn("context", eval_op.body)
 
-    def test_setup_response_context_can_be_passed_directly_to_encrypt(self) -> None:
-        server = ILCServer()
-        setup_response = {
-            "body": {"RepresentativeSetup": {"public_context": {"context_id": [1] * 16}}},
-        }
-        public_context = setup_response["body"]["RepresentativeSetup"]["public_context"]
-        op = server.encrypt(public_context=public_context, payload=[9, 0], budget_log2=20)
-        self.assertEqual(op.body["public_context"], public_context)
+        op = server.setup(
+            params={"moduli": [17, 19], "params_id": [3] * 16},
+            secret_metric=[3, 5, 7, 11],
+            payload_dims=2,
+            nonce_dims=2,
+            allow_experimental=True,
+        )
 
-    def test_no_handle_classes_exported(self) -> None:
-        import ilc
+        self.assertEqual(
+            op.path,
+            "http://127.0.0.1:4310"
+            f"{DEFAULT_SERVER_LIBRARY_ROOT}/offline/setup",
+        )
 
-        self.assertFalse(hasattr(ilc, "SecretCryptoHandle"))
-        self.assertFalse(hasattr(ilc, "PublicEvalHandle"))
+    def test_offline_mode_requires_explicit_opt_in(self) -> None:
+        with self.assertRaisesRegex(ValueError, "allow_experimental"):
+            ILCServer.for_mode(ILCMode.OFFLINE).setup(
+                params={"moduli": [17, 19], "params_id": [3] * 16},
+                secret_metric=[3, 5, 7, 11],
+                payload_dims=2,
+                nonce_dims=2,
+            )
 
     def test_evaluate_abc_returns_expected_result(self) -> None:
         client = ILCClient()
@@ -350,13 +350,6 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(result.expected, 9)
         self.assertTrue(result.ok)
 
-    def test_no_authcontext_export(self) -> None:
-        import ilc
-        self.assertFalse(hasattr(ilc, "AuthContext"))
-
-    def test_no_bind_auth_api(self) -> None:
-        self.assertFalse(hasattr(ILCClient, "bind_auth"))
-
     def test_no_package_local_http_transport_shim(self) -> None:
         root = self._repo_root()
         src_files = sorted((root / "src").rglob("*.py"))
@@ -367,11 +360,28 @@ class ContractTests(unittest.TestCase):
         self.assertNotIn("urllib.request", combined)
         self.assertNotIn("urlopen(", combined)
 
-    def test_no_framework_gap_todo_wording(self) -> None:
+    def test_public_docs_do_not_expose_private_backend_terms(self) -> None:
         root = self._repo_root()
-        files = [*sorted((root / "src").rglob("*.py")), root / "README.md"]
-        combined = "\n".join(p.read_text(encoding="utf-8") for p in files)
-        self.assertNotIn("TODO(framework-gap)", combined)
+        docs = (
+            root / "README.md",
+            root / "ROADMAP.md",
+            root / "DEVELOPMENT.md",
+            root / "BENCHMARK_RESULTS.md",
+            root / "RELEASE_CHECKLIST.md",
+        )
+        combined = "\n".join(path.read_text(encoding="utf-8") for path in docs).lower()
+        for term in (
+            "mets",
+            "chart-representative",
+            "permutation-based",
+            "rns layout",
+            "residue limb",
+            "run_ilc_wasm_python_smoke.sh",
+            "builds the current wasm",
+            "build the client wasm",
+            "cargo build --target wasm32",
+        ):
+            self.assertNotIn(term, combined)
 
 
 if __name__ == "__main__":

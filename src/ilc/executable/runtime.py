@@ -1,4 +1,4 @@
-"""Shared node-by-node executable-encryption runtime."""
+"""Graph-blind executable-encryption runtime."""
 
 from __future__ import annotations
 
@@ -7,8 +7,8 @@ from dataclasses import dataclass
 from types import MappingProxyType
 
 from .errors import ProgramValidationError
-from .program import EncryptedProgram, PlainProgram
-from .protocol import ExecutableEncryptionProvider
+from .program import EncryptedProgram
+from .protocol import ExecutableEvaluator
 from .tensors import EncryptedTensor
 
 
@@ -46,54 +46,61 @@ class ExecutableGraphRuntime:
 
     def execute(
         self,
-        provider: ExecutableEncryptionProvider,
-        program: PlainProgram,
+        provider: ExecutableEvaluator,
         encrypted_program: EncryptedProgram,
         inputs: Mapping[str, EncryptedTensor],
-        *,
-        validate_program: bool = True,
     ) -> ExecutionArtifact:
-        if validate_program:
-            program.revalidate()
-            provider.validate_program(program)
-        self._validate_encrypted_program(provider, program, encrypted_program)
-        self._validate_inputs(provider, program, inputs)
-        outputs = provider.execute_program(encrypted_program, inputs)
-        self._validate_outputs(provider, program, outputs)
+        evaluator = provider.evaluator_view()
+        self._validate_encrypted_program(evaluator, encrypted_program)
+        self._validate_inputs(evaluator, encrypted_program, inputs)
+        outputs = evaluator.execute_program(encrypted_program, inputs)
+        self._validate_outputs(evaluator, encrypted_program, outputs)
 
         return ExecutionArtifact.create(
             program_id=encrypted_program.program_id,
-            provider_id=provider.provider_id,
-            session_id=provider.session.session_id,
+            provider_id=evaluator.provider_id,
+            session_id=evaluator.session.session_id,
             representation_type=encrypted_program.representation_type,
             outputs=outputs,
         )
 
     @staticmethod
     def _validate_encrypted_program(
-        provider: ExecutableEncryptionProvider,
-        program: PlainProgram,
+        provider: ExecutableEvaluator,
         encrypted_program: EncryptedProgram,
     ) -> None:
         if encrypted_program.provider_id != provider.provider_id:
             raise ProgramValidationError("encrypted program provider mismatch")
         if encrypted_program.session_id != provider.session.session_id:
             raise ProgramValidationError("encrypted program session mismatch")
-        if encrypted_program.program_id != program.id:
-            raise ProgramValidationError("encrypted program id mismatch")
+        if not encrypted_program.program_id:
+            raise ProgramValidationError("encrypted program id is empty")
         if not encrypted_program.representation_type:
             raise ProgramValidationError("encrypted program representation_type is empty")
+        if len(encrypted_program.input_shapes) < len(encrypted_program.input_ids):
+            raise ProgramValidationError("encrypted program input metadata mismatch")
+        if len(encrypted_program.output_ids) != len(encrypted_program.output_shapes):
+            raise ProgramValidationError("encrypted program output metadata mismatch")
+        if len(set(encrypted_program.input_ids)) != len(encrypted_program.input_ids):
+            raise ProgramValidationError("encrypted program input ids are not unique")
+        if len(set(encrypted_program.output_ids)) != len(encrypted_program.output_ids):
+            raise ProgramValidationError("encrypted program output ids are not unique")
 
     @staticmethod
     def _validate_inputs(
-        provider: ExecutableEncryptionProvider,
-        program: PlainProgram,
+        provider: ExecutableEvaluator,
+        encrypted_program: EncryptedProgram,
         inputs: Mapping[str, EncryptedTensor],
     ) -> None:
-        expected = set(program.input_ids)
+        expected = set(encrypted_program.input_ids)
         if set(inputs) != expected:
             raise ProgramValidationError(f"input ids mismatch: expected {expected!r}, got {set(inputs)!r}")
-        shapes = {node.id: node.output_shape for node in program.nodes}
+        shapes = dict(
+            zip(
+                encrypted_program.input_ids,
+                encrypted_program.input_shapes[: len(encrypted_program.input_ids)],
+            )
+        )
         for input_id, tensor in inputs.items():
             if tensor.provider_id != provider.provider_id:
                 raise ProgramValidationError(f"input {input_id!r} provider mismatch")
@@ -104,14 +111,14 @@ class ExecutableGraphRuntime:
 
     @staticmethod
     def _validate_outputs(
-        provider: ExecutableEncryptionProvider,
-        program: PlainProgram,
+        provider: ExecutableEvaluator,
+        encrypted_program: EncryptedProgram,
         outputs: Mapping[str, EncryptedTensor],
     ) -> None:
-        expected = set(program.output_ids)
+        expected = set(encrypted_program.output_ids)
         if set(outputs) != expected:
             raise ProgramValidationError(f"output ids mismatch: expected {expected!r}, got {set(outputs)!r}")
-        shapes = {node.id: node.output_shape for node in program.nodes}
+        shapes = dict(zip(encrypted_program.output_ids, encrypted_program.output_shapes))
         for output_id, tensor in outputs.items():
             if tensor.provider_id != provider.provider_id:
                 raise ProgramValidationError(f"output {output_id!r} provider mismatch")

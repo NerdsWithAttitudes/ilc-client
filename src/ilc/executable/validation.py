@@ -19,7 +19,7 @@ def estimate_depth(program: PlainProgram) -> dict[str, int]:
             depth[node.id] = 0
         elif node.op == ProgramOp.ADD:
             depth[node.id] = max(depth[input_id] for input_id in node.inputs)
-        elif node.op in (ProgramOp.MUL, ProgramOp.GEMM):
+        elif node.op in (ProgramOp.MUL, ProgramOp.GEMM, ProgramOp.SELECT):
             depth[node.id] = max(depth[input_id] for input_id in node.inputs) + 1
     return depth
 

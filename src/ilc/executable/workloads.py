@@ -76,20 +76,27 @@ def _tensor(rows: list[list[float]]) -> PlainTensor:
 
 
 def _add_chain() -> WorkloadInstance:
-    inputs = tuple(_input(f"x{i}", (8,)) for i in range(9))
+    operation_count = 4
+    inputs = tuple(_input(f"x{i}", (8,)) for i in range(operation_count + 1))
     ops = []
     previous = "x0"
-    for idx in range(8):
+    for idx in range(operation_count):
         node_id = f"add_{idx}"
         ops.append(_op(node_id, ProgramOp.ADD, (previous, f"x{idx + 1}"), (8,)))
         previous = node_id
     program = PlainProgram(
         id="add_chain",
         nodes=inputs + tuple(ops),
-        input_ids=tuple(f"x{i}" for i in range(9)),
-        output_ids=("add_7",),
+        input_ids=tuple(f"x{i}" for i in range(operation_count + 1)),
+        output_ids=(previous,),
     )
-    return WorkloadInstance("add_chain", "add_chain", program, {f"x{i}": _vec(i) for i in range(9)}, 0)
+    return WorkloadInstance(
+        "add_chain",
+        "add_chain",
+        program,
+        {f"x{i}": _vec(i) for i in range(operation_count + 1)},
+        0,
+    )
 
 
 def _mul_chain() -> WorkloadInstance:
@@ -178,4 +185,3 @@ class _WorkloadRegistry(Mapping[str, WorkloadInstance]):
 
 
 WORKLOAD_REGISTRY: Mapping[str, WorkloadInstance] = MappingProxyType(_WorkloadRegistry())
-

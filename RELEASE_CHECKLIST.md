@@ -1,28 +1,24 @@
 # Release Checklist
 
-This checklist defines the standard process for publishing a testable ILC client
-WASM artifact and validating it through `ilc-client-public` CI.
+This checklist defines how to provision a released ILC client WASM artifact and
+validate it through `ilc-client-public` CI. This repository does not compile or
+publish the proprietary artifact.
 
-## 1) Build and publish WASM (private ILC repo)
+## 1) Provision a released WASM artifact
 
-1. Build `cipher_wasm.wasm` from the private ILC repository.
-2. Compute digest:
+Obtain these values from the artifact publisher:
+
+1. An immutable, versioned artifact URL (or the artifact bytes for CI secret
+   provisioning).
+2. Its digest:
    - `sha256sum cipher_wasm.wasm`
-3. Publish the WASM to an immutable versioned URL:
-   - GitHub release asset or versioned object storage URL.
-4. Keep a matching release note entry with:
+3. A release record containing:
    - artifact URL
    - SHA-256
    - source commit/tag
 
-Automation:
-- Private repo workflow: `.github/workflows/publish-ilc-client-wasm.yml`
-- Inputs:
-  - `release_tag`
-  - `public_repo` (default `NerdsWithAttitudes/ilc-client-public`)
-  - `publish_release`
-- Required secret in private repo when publishing:
-  - `PUBLIC_REPO_PAT` (repo-write PAT for target public repo)
+Artifact compilation and publication are outside the scope of this public
+repository.
 
 ## 2) Provision CI test identity
 
@@ -69,18 +65,17 @@ Run public package checks from `ilc-client-public`:
 ./scripts/bootstrap_and_test.sh
 ```
 
-Run the full local equivalent of the GitHub `Live ABC Smoke` job from the
-private parent `ilc` repo:
+With a prebuilt artifact and configured live service, run:
 
 ```bash
-cd /path/to/ilc
-bash ci/run_ilc_wasm_python_smoke.sh
+ILC_WASM_PATH=/absolute/path/to/cipher_wasm.wasm \
+ILC_CLIENT_WASM_SHA256="<sha256-hex>" \
+./scripts/ci_live_smoke.sh
 ```
 
-The parent script builds the client WASM, starts a local `ilc-http-server`,
-mints both required bearer tokens, and runs
-`ilc-client-public/examples/abc.py` with the same local-kernel install path used
-by CI.
+The remaining service, identity, and token variables listed in
+`DEVELOPMENT.md` must also be configured. This check consumes and verifies the
+artifact; it does not compile it or start a service.
 
 ## 5) CI pass criteria
 

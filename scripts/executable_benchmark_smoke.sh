@@ -5,7 +5,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 VENV_DIR="${VENV_DIR:-.venv}"
-WORKLOAD="${ILC_EXECUTABLE_WORKLOAD:-mnist_linear_v1_b1}"
+WORKLOAD="${ILC_EXECUTABLE_WORKLOAD:-gemm_chain_small}"
 PROVIDER="${ILC_EXECUTABLE_PROVIDER:-ckks}"
 REPEAT="${ILC_EXECUTABLE_REPEAT:-1}"
 

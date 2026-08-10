@@ -2,43 +2,54 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import random
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from math import isfinite, prod
 from numbers import Real
 from typing import Any
 from uuid import uuid4
 
-from ..encoding import EncryptedGraphProgram, encode_program, validate_encrypted_graph_program
+from ..encoding import (
+    ExecutableProfile,
+    ProgramEncoding,
+    compile_nonce_graph,
+    validate_program_encoding,
+)
+from ..encrypted_interpreter import (
+    direct_traversal_counts,
+    execute_encrypted_incidence,
+    validate_encrypted_incidence_metadata,
+)
 from ..errors import (
     DepthBudgetError,
     MissingDependencyError,
-    ProgramValidationError,
     ProviderConfigurationError,
     ShapeMismatchError,
 )
-from ..program import PlainProgram, ProgramOp
+from ..program import PlainProgram, ProgramOp, gemm_output_shape
 from ..session import compute_fingerprint
 from ..tensors import PlainTensor
 from ..validation import required_program_depth
-from ._helpers import gemm_shape, validate_pair, validate_tensor
+from ._helpers import validate_pair, validate_tensor
 
 
 @dataclass(frozen=True)
 class CKKSConfig:
-    """Public CKKS configuration for correctness-first scalar packing."""
+    """Public CKKS configuration for one-ciphertext SIMD tensor packing."""
 
     multiplicative_depth: int = 5
     scaling_mod_size: int = 50
     first_mod_size: int = 60
     relative_tolerance: float = 1e-3
     absolute_tolerance: float = 1e-6
-    packing: str = "scalar"
+    batch_size: int = 2048
+    packing: str = "simd"
     ring_dimension: int | None = None
     scaling_technique: str = "openfhe-auto"
 
     def __post_init__(self) -> None:
-        for name in ("multiplicative_depth", "scaling_mod_size", "first_mod_size"):
+        for name in ("multiplicative_depth", "scaling_mod_size", "first_mod_size", "batch_size"):
             value = getattr(self, name)
             if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
                 raise ValueError(f"{name} must be a positive integer")
@@ -47,8 +58,10 @@ class CKKSConfig:
             if isinstance(value, bool) or not isinstance(value, Real) or not isfinite(float(value)) or value < 0:
                 raise ValueError(f"{name} must be a finite non-negative real")
             object.__setattr__(self, name, float(value))
-        if self.packing != "scalar":
-            raise ValueError("only scalar CKKS packing is supported in V1")
+        if self.batch_size & (self.batch_size - 1):
+            raise ValueError("batch_size must be a power of two")
+        if self.packing != "simd":
+            raise ValueError("only SIMD CKKS packing is supported")
         if not isinstance(self.scaling_technique, str) or not self.scaling_technique:
             raise ValueError("scaling_technique must be a non-empty string")
         if self.ring_dimension is not None and (
@@ -76,25 +89,74 @@ class CKKSEncryptedTensor:
     session_id: str
     shape: tuple[int, ...]
     depth_used: int
-    _ciphertexts: tuple[Any, ...] = field(repr=False)
+    _ciphertext: Any = field(repr=False)
+    _column_ciphertext: Any | None = field(default=None, repr=False)
+    _gemm_lhs_rows: tuple[Any, ...] = field(default=(), repr=False)
+    _gemm_rhs_batches: tuple[Any, ...] = field(default=(), repr=False)
     provider_id: str = field(default="ckks", init=False)
 
     def __post_init__(self) -> None:
         shape = tuple(int(dim) for dim in self.shape)
-        ciphertexts = tuple(self._ciphertexts)
         if not shape or any(dim <= 0 for dim in shape):
             raise ValueError("shape must contain positive dimensions")
-        if len(ciphertexts) != prod(shape):
-            raise ValueError("ciphertext count must match shape product")
         object.__setattr__(self, "shape", shape)
-        object.__setattr__(self, "_ciphertexts", ciphertexts)
 
 
-CKKSEncryptedProgram = EncryptedGraphProgram[CKKSEncryptedTensor]
+@dataclass(frozen=True)
+class CKKSEncryptedProgram:
+    """CKKS-native encrypted incidence plus public opcode/type profile."""
+
+    session_id: str
+    program_id: str
+    profile: ExecutableProfile
+    row_ids: tuple[str, ...]
+    input_ids: tuple[str, ...]
+    output_ids: tuple[str, ...]
+    input_shapes: tuple[tuple[int, ...], ...]
+    output_shapes: tuple[tuple[int, ...], ...]
+    node_shapes: tuple[tuple[int, ...], ...]
+    node_levels: tuple[int, ...]
+    operations: tuple[ProgramOp, ...]
+    operand_shapes: tuple[tuple[tuple[int, ...], tuple[int, ...]] | None, ...]
+    adjacency: CKKSEncryptedTensor = field(repr=False)
+    input_selector: CKKSEncryptedTensor = field(repr=False)
+    output_selector: CKKSEncryptedTensor = field(repr=False)
+    encrypted_nonce_inputs: tuple[CKKSEncryptedTensor, ...] = field(repr=False)
+    provider_id: str = field(default="ckks", init=False)
+    representation_type: str = field(default="ckks_encrypted_incidence_graph_v4", init=False)
+
+    @property
+    def profile_id(self) -> str:
+        return self.profile.profile_id
+
+
+@dataclass(frozen=True)
+class CKKSEvaluator:
+    """CKKS execution view containing no secret-key reference or decrypt API."""
+
+    _engine: "CKKSProvider" = field(repr=False)
+
+    @property
+    def provider_id(self) -> str:
+        return self._engine.provider_id
+
+    @property
+    def session(self) -> CKKSSession:
+        return self._engine.session
+
+    def evaluator_view(self) -> "CKKSEvaluator":
+        return self
+
+    def execute_program(
+        self,
+        encrypted_program: CKKSEncryptedProgram,
+        inputs: Mapping[str, CKKSEncryptedTensor],
+    ) -> Mapping[str, CKKSEncryptedTensor]:
+        return self._engine._execute_program(encrypted_program, inputs)
 
 
 class CKKSProvider:
-    """OpenFHE-backed CKKS provider with scalar-packed tensor operations."""
+    """OpenFHE-backed provider using CKKS-native packed graph execution."""
 
     def __init__(self, config: CKKSConfig | None = None) -> None:
         self._openfhe = _require_openfhe()
@@ -104,6 +166,13 @@ class CKKSProvider:
         public_key = _public_attr(key_pair, ("publicKey", "public_key", "GetPublicKey"))
         secret_key = _public_attr(key_pair, ("secretKey", "secret_key", "GetSecretKey"))
         context.EvalMultKeyGen(secret_key)
+        context.EvalSumKeyGen(secret_key)
+        rotations = []
+        shift = 1
+        while shift < self._config.batch_size:
+            rotations.extend((-shift, shift))
+            shift *= 2
+        context.EvalRotateKeyGen(secret_key, rotations)
         self._session = CKKSSession(
             provider_id="ckks",
             session_id=uuid4().hex,
@@ -113,6 +182,9 @@ class CKKSProvider:
             _public_key=public_key,
         )
         self._secret_key = secret_key
+        self._mask_cache: dict[int, Any] = {}
+        self._prefix_mask_cache: dict[int, Any] = {}
+        self._packing_roles_by_shape: dict[tuple[int, ...], set[str]] = {}
 
     @property
     def provider_id(self) -> str:
@@ -130,6 +202,26 @@ class CKKSProvider:
     def relative_tolerance(self) -> float:
         return self._config.relative_tolerance
 
+    @property
+    def benchmark_metadata(self) -> Mapping[str, object]:
+        return {
+            "provider": "ckks",
+            "library": "OpenFHE Python 1.5.x",
+            "multiplicative_depth": self._config.multiplicative_depth,
+            "scaling_mod_size": self._config.scaling_mod_size,
+            "scaling_technique": self._config.scaling_technique,
+            "packing": self._config.packing,
+            "batch_size": self._config.batch_size,
+            "encryption_boundary": "in-process OpenFHE",
+            "execution_strategy": "encrypted-incidence-nonce-graph",
+            "gemm_strategy": "blocked-simd-row-product",
+            "declared_program_leakage": (
+                "fixed profile commitment, augmented node count, public opcode/type/stage "
+                "schedule, tensor shapes, input/output identifiers; branch incidence encrypted"
+            ),
+            "evaluator_key_custody": "evaluation view excludes secret key and decrypt API",
+        }
+
     def validate_program(self, program: PlainProgram) -> None:
         program.revalidate()
         required_depth = max(required_program_depth(program), _required_encrypted_graph_depth(program))
@@ -141,12 +233,47 @@ class CKKSProvider:
                 configured_depth=self._config.multiplicative_depth,
             )
 
+    def interpreter_operation_count(self, encoding: ProgramEncoding) -> Mapping[str, int]:
+        counts = direct_traversal_counts(encoding)
+        return {
+            **counts,
+            "prepared_program_ciphertexts": 3 + len(encoding.nonce_inputs),
+        }
+
+    def evaluator_view(self) -> CKKSEvaluator:
+        engine = object.__new__(CKKSProvider)
+        engine._openfhe = self._openfhe
+        engine._config = self._config
+        engine._session = self._session
+        engine._mask_cache = self._mask_cache
+        engine._prefix_mask_cache = self._prefix_mask_cache
+        engine._packing_roles_by_shape = self._packing_roles_by_shape
+        return CKKSEvaluator(engine)
+
     def encrypt_tensor(self, tensor: PlainTensor) -> CKKSEncryptedTensor:
+        self._require_capacity(prod(tensor.shape), "encrypt_tensor")
+        roles = self._packing_roles_by_shape.get(tensor.shape, set())
+        column_values = (
+            None if roles else _column_major_values(tensor.values, tensor.shape)
+        )
         return CKKSEncryptedTensor(
             session_id=self._session.session_id,
             shape=tensor.shape,
             depth_used=0,
-            _ciphertexts=tuple(self._encrypt_scalar(value) for value in tensor.values),
+            _ciphertext=self._encrypt_vector(tensor.values),
+            _column_ciphertext=(
+                None if column_values is None else self._encrypt_vector(column_values)
+            ),
+            _gemm_lhs_rows=(
+                self._encrypt_gemm_lhs_rows(tensor.values, tensor.shape)
+                if "lhs" in roles
+                else ()
+            ),
+            _gemm_rhs_batches=(
+                self._encrypt_gemm_rhs_batches(tensor.values, tensor.shape)
+                if "rhs" in roles
+                else ()
+            ),
         )
 
     def encrypt_program(
@@ -154,22 +281,47 @@ class CKKSProvider:
         program: PlainProgram,
         *,
         assume_validated: bool = False,
+        encoding: ProgramEncoding | None = None,
     ) -> CKKSEncryptedProgram:
         if not assume_validated:
             self.validate_program(program)
-        encoding = encode_program(program)
-        return EncryptedGraphProgram[CKKSEncryptedTensor](
-            provider_id="ckks",
+        if encoding is None:
+            raise ProviderConfigurationError(
+                "encrypted-program execution requires an explicitly compiled execution profile"
+            )
+        validate_program_encoding(encoding)
+        if encoding.program_id != program.id:
+            raise ProviderConfigurationError("compiled program id mismatch")
+        required_depth = _required_encoding_depth(encoding)
+        if required_depth > self._config.multiplicative_depth:
+            raise DepthBudgetError(
+                "execution profile exceeds CKKS multiplicative-depth budget",
+                operation="encrypt_program",
+                required_depth=required_depth,
+                configured_depth=self._config.multiplicative_depth,
+            )
+        for operation, operand_shapes in zip(encoding.operations, encoding.operand_shapes):
+            if operation == ProgramOp.GEMM and operand_shapes is not None:
+                lhs_shape, rhs_shape = operand_shapes
+                self._packing_roles_by_shape.setdefault(lhs_shape, set()).add("lhs")
+                self._packing_roles_by_shape.setdefault(rhs_shape, set()).add("rhs")
+        return CKKSEncryptedProgram(
             session_id=self._session.session_id,
             program_id=program.id,
-            node_ids=encoding.node_ids,
+            profile=encoding.profile,
+            row_ids=encoding.row_ids,
             input_ids=encoding.input_ids,
             output_ids=encoding.output_ids,
+            output_shapes=encoding.output_shapes,
             node_shapes=encoding.node_shapes,
-            encrypted_tensors={
-                name: self.encrypt_tensor(tensor)
-                for name, tensor in encoding.tensors.items()
-            },
+            node_levels=encoding.node_levels,
+            operations=encoding.operations,
+            operand_shapes=encoding.operand_shapes,
+            input_shapes=encoding.input_shapes,
+            adjacency=self._encrypt_control_tensor(encoding.tensors["adjacency"]),
+            input_selector=self._encrypt_control_tensor(encoding.tensors["input_selector"]),
+            output_selector=self._encrypt_control_tensor(encoding.tensors["output_selector"]),
+            encrypted_nonce_inputs=tuple(self.encrypt_tensor(tensor) for tensor in encoding.nonce_inputs),
         )
 
     def execute_program(
@@ -177,34 +329,23 @@ class CKKSProvider:
         encrypted_program: CKKSEncryptedProgram,
         inputs: Mapping[str, CKKSEncryptedTensor],
     ) -> Mapping[str, CKKSEncryptedTensor]:
-        """Execute an encrypted-program artifact through local CKKS operations.
+        return self.evaluator_view().execute_program(encrypted_program, inputs)
 
-        CKKS V1 encrypts the graph/tensor representation and keeps execution
-        entirely client-side. The executor uses only public shape metadata plus
-        encrypted opcode, input, output, and operand selectors; it does not
-        inspect a plaintext graph.
-        """
+    def _execute_program(
+        self,
+        encrypted_program: CKKSEncryptedProgram,
+        inputs: Mapping[str, CKKSEncryptedTensor],
+    ) -> Mapping[str, CKKSEncryptedTensor]:
+        """Execute encrypted graph controls through local CKKS operations."""
 
         self._validate_encrypted_program_artifact(encrypted_program)
         input_values = self._validate_execution_inputs(encrypted_program, inputs)
-        values: list[CKKSEncryptedTensor] = []
-        anchor = self._anchor_ciphertext(encrypted_program)
-
-        for node_index, output_shape in enumerate(encrypted_program.node_shapes):
-            terms: list[CKKSEncryptedTensor] = []
-            terms.extend(self._encrypted_input_terms(encrypted_program, input_values, node_index, output_shape))
-            terms.extend(self._encrypted_operation_terms(encrypted_program, values, node_index, output_shape))
-            values.append(self._sum_or_zero(terms, output_shape, anchor))
-
-        return {
-            output_id: self._encrypted_output(encrypted_program, values, output_row)
-            for output_row, output_id in enumerate(encrypted_program.output_ids)
-        }
+        return execute_encrypted_incidence(self, encrypted_program, input_values)
 
     def decrypt_tensor(self, tensor: CKKSEncryptedTensor) -> PlainTensor:
         tensor = self._validate_tensor(tensor, "decrypt_tensor")
         return PlainTensor(
-            values=tuple(self._decrypt_scalar(ciphertext) for ciphertext in tensor._ciphertexts),
+            values=self._decrypt_vector(tensor._ciphertext, prod(tensor.shape)),
             shape=tensor.shape,
         )
 
@@ -214,9 +355,14 @@ class CKKSProvider:
             session_id=self._session.session_id,
             shape=lhs.shape,
             depth_used=max(lhs.depth_used, rhs.depth_used),
-            _ciphertexts=tuple(
-                self._call("add", lambda left=left, right=right: self._session._context.EvalAdd(left, right))
-                for left, right in zip(lhs._ciphertexts, rhs._ciphertexts)
+            _ciphertext=self._call(
+                "add",
+                lambda: self._session._context.EvalAdd(lhs._ciphertext, rhs._ciphertext),
+            ),
+            _column_ciphertext=self._binary_column_layout("add", lhs, rhs),
+            _gemm_lhs_rows=self._binary_layouts("add", lhs._gemm_lhs_rows, rhs._gemm_lhs_rows),
+            _gemm_rhs_batches=self._binary_layouts(
+                "add", lhs._gemm_rhs_batches, rhs._gemm_rhs_batches
             ),
         )
 
@@ -227,37 +373,120 @@ class CKKSProvider:
             session_id=self._session.session_id,
             shape=lhs.shape,
             depth_used=depth,
-            _ciphertexts=tuple(
-                self._call("mul", lambda left=left, right=right: self._session._context.EvalMult(left, right))
-                for left, right in zip(lhs._ciphertexts, rhs._ciphertexts)
+            _ciphertext=self._call(
+                "mul",
+                lambda: self._session._context.EvalMult(lhs._ciphertext, rhs._ciphertext),
+            ),
+            _column_ciphertext=self._binary_column_layout("mul", lhs, rhs),
+            _gemm_lhs_rows=self._binary_layouts("mul", lhs._gemm_lhs_rows, rhs._gemm_lhs_rows),
+            _gemm_rhs_batches=self._binary_layouts(
+                "mul", lhs._gemm_rhs_batches, rhs._gemm_rhs_batches
             ),
         )
 
     def gemm(self, lhs: CKKSEncryptedTensor, rhs: CKKSEncryptedTensor) -> CKKSEncryptedTensor:
         lhs, rhs = self._validate_pair(lhs, rhs, "gemm", same_shape=False)
-        rows, shared, cols = gemm_shape(lhs.shape, rhs.shape)
-        depth = self._next_depth("gemm", lhs, rhs)
-        out = []
-        for row in range(rows):
-            for col in range(cols):
-                acc = None
-                for idx in range(shared):
-                    product = self._call(
+        output_shape = gemm_output_shape(lhs.shape, rhs.shape)
+        if output_shape is None:
+            raise ShapeMismatchError(
+                f"gemm requires compatible rank-2/rank-3 tensors, got {lhs.shape} @ {rhs.shape}"
+            )
+        lhs_batch, rows, shared = (1, lhs.shape[0], lhs.shape[1]) if len(lhs.shape) == 2 else lhs.shape
+        rhs_batch, _, cols = (1, rhs.shape[0], rhs.shape[1]) if len(rhs.shape) == 2 else rhs.shape
+        batch = max(lhs_batch, rhs_batch)
+        if lhs._gemm_lhs_rows and rhs._gemm_rhs_batches:
+            return self._gemm_blocked(
+                lhs,
+                rhs,
+                output_shape,
+                lhs_batch,
+                rhs_batch,
+                batch,
+                rows,
+                shared,
+                cols,
+            )
+        return self._gemm_direct(
+            lhs,
+            rhs,
+            output_shape,
+            lhs_batch,
+            rhs_batch,
+            batch,
+            rows,
+            shared,
+            cols,
+        )
+
+    def select_batch(
+        self,
+        selector: CKKSEncryptedTensor,
+        selections: Sequence[
+            tuple[Sequence[int], Sequence[CKKSEncryptedTensor], tuple[int, ...]]
+        ],
+    ) -> tuple[CKKSEncryptedTensor, ...]:
+        selector = self._validate_tensor(selector, "encrypted incidence selector")
+        return tuple(
+            self._select(selector, slots, candidates, shape)
+            for slots, candidates, shape in selections
+        )
+
+    def _gemm_direct(
+        self,
+        lhs: CKKSEncryptedTensor,
+        rhs: CKKSEncryptedTensor,
+        output_shape: tuple[int, ...],
+        lhs_batch: int,
+        rhs_batch: int,
+        batch: int,
+        rows: int,
+        shared: int,
+        cols: int,
+    ) -> CKKSEncryptedTensor:
+        """Evaluate direct tensor GEMM when no executable-program packing profile exists."""
+
+        depth = max(lhs.depth_used, rhs.depth_used) + 3
+        if depth > self._config.multiplicative_depth:
+            raise DepthBudgetError(
+                "gemm exceeds CKKS multiplicative-depth budget",
+                operation="gemm",
+                required_depth=depth,
+                configured_depth=self._config.multiplicative_depth,
+            )
+        if rhs._column_ciphertext is None:
+            raise ProviderConfigurationError("gemm rhs is missing its packed column layout")
+        row_terms = []
+        column_terms = []
+        for batch_index in range(batch):
+            lhs_offset = (0 if lhs_batch == 1 else batch_index) * rows * shared
+            rhs_offset = (0 if rhs_batch == 1 else batch_index) * shared * cols
+            rhs_columns = [
+                self._rotate(rhs._column_ciphertext, rhs_offset + column * shared)
+                for column in range(cols)
+            ]
+            for row in range(rows):
+                lhs_row = self._rotate(lhs._ciphertext, lhs_offset + row * shared)
+                for col in range(cols):
+                    inner = self._call(
                         "gemm",
-                        lambda left=lhs._ciphertexts[row * shared + idx], right=rhs._ciphertexts[idx * cols + col]: (
-                            self._session._context.EvalMult(left, right)
+                        lambda lhs_row=lhs_row, rhs_column=rhs_columns[col]: (
+                            self._session._context.EvalInnerProduct(lhs_row, rhs_column, shared)
                         ),
                     )
-                    acc = product if acc is None else self._call(
+                    isolated = self._call(
                         "gemm",
-                        lambda acc=acc, product=product: self._session._context.EvalAdd(acc, product),
+                        lambda inner=inner: self._session._context.EvalMult(inner, self._mask(0)),
                     )
-                out.append(acc)
+                    row_slot = batch_index * rows * cols + row * cols + col
+                    column_slot = batch_index * rows * cols + col * rows + row
+                    row_terms.append(self._rotate(isolated, -row_slot))
+                    column_terms.append(self._rotate(isolated, -column_slot))
         return CKKSEncryptedTensor(
             session_id=self._session.session_id,
-            shape=(rows, cols),
+            shape=output_shape,
             depth_used=depth,
-            _ciphertexts=tuple(out),
+            _ciphertext=self._sum_ciphertexts(row_terms, "gemm row layout"),
+            _column_ciphertext=self._sum_ciphertexts(column_terms, "gemm column layout"),
         )
 
     def _make_context(self, config: CKKSConfig) -> Any:
@@ -272,7 +501,7 @@ class CKKSProvider:
             if hasattr(params, "SetFirstModSize"):
                 params.SetFirstModSize(config.first_mod_size)
             if hasattr(params, "SetBatchSize"):
-                params.SetBatchSize(1)
+                params.SetBatchSize(config.batch_size)
             if config.ring_dimension is not None:
                 if hasattr(params, "SetRingDim"):
                     params.SetRingDim(config.ring_dimension)
@@ -282,33 +511,33 @@ class CKKSProvider:
             context.Enable(_feature(self._openfhe, "PKE"))
             context.Enable(_feature(self._openfhe, "KEYSWITCH"))
             context.Enable(_feature(self._openfhe, "LEVELEDSHE"))
+            context.Enable(_feature(self._openfhe, "ADVANCEDSHE"))
             return context
         except ProviderConfigurationError:
             raise
         except Exception as exc:
             raise ProviderConfigurationError(f"OpenFHE rejected CKKS configuration: {exc}") from exc
 
-    def _encrypt_scalar(self, value: float) -> Any:
+    def _encrypt_vector(self, values: Sequence[float]) -> Any:
         return self._call(
             "encrypt",
             lambda: self._session._context.Encrypt(
                 self._session._public_key,
-                self._session._context.MakeCKKSPackedPlaintext([float(value)]),
+                self._session._context.MakeCKKSPackedPlaintext([float(value) for value in values]),
             ),
         )
 
-    def _decrypt_scalar(self, ciphertext: Any) -> float:
+    def _decrypt_vector(self, ciphertext: Any, length: int) -> tuple[float, ...]:
         plaintext = self._call("decrypt", lambda: self._session._context.Decrypt(self._secret_key, ciphertext))
         if hasattr(plaintext, "SetLength"):
-            plaintext.SetLength(1)
+            plaintext.SetLength(length)
         if hasattr(plaintext, "GetRealPackedValue"):
             values = plaintext.GetRealPackedValue()
         elif hasattr(plaintext, "GetCKKSPackedValue"):
             values = plaintext.GetCKKSPackedValue()
         else:
             raise ProviderConfigurationError("OpenFHE plaintext has no packed value accessor")
-        value = values[0]
-        return float(value.real if hasattr(value, "real") else value)
+        return tuple(float(value.real if hasattr(value, "real") else value) for value in values[:length])
 
     def _next_depth(self, operation: str, lhs: CKKSEncryptedTensor, rhs: CKKSEncryptedTensor) -> int:
         depth = max(lhs.depth_used, rhs.depth_used) + 1
@@ -320,6 +549,414 @@ class CKKSProvider:
                 configured_depth=self._config.multiplicative_depth,
             )
         return depth
+
+    def _select(
+        self,
+        selector: CKKSEncryptedTensor,
+        selector_slots: Sequence[int],
+        candidates: Sequence[CKKSEncryptedTensor],
+        shape: tuple[int, ...],
+    ) -> CKKSEncryptedTensor:
+        if not candidates or len(selector_slots) != len(candidates):
+            raise ProviderConfigurationError("encrypted selection requires aligned candidates")
+        if any(candidate.shape != shape for candidate in candidates):
+            raise ProviderConfigurationError("encrypted selection candidate shape mismatch")
+        terms = []
+        column_terms = []
+        lhs_layout_terms: list[list[Any]] = []
+        rhs_layout_terms: list[list[Any]] = []
+        selector_depths = []
+        for slot, candidate in zip(selector_slots, candidates):
+            if selector.shape == (1,) and slot == 0:
+                selected = selector._ciphertext
+                selector_depths.append(selector.depth_used)
+            else:
+                # The selected edge weight must cover every provider-native
+                # layout, including GEMM blocks beyond the logical tensor prefix.
+                selected = self._broadcast_slot(
+                    selector._ciphertext,
+                    slot,
+                    self._config.batch_size,
+                )
+                selector_depths.append(selector.depth_used + 1)
+            terms.append(
+                self._call(
+                    "execute_program select",
+                    lambda selected=selected, candidate=candidate: self._session._context.EvalMult(
+                        selected, candidate._ciphertext
+                    ),
+                )
+            )
+            if candidate._column_ciphertext is not None:
+                column_terms.append(
+                    self._call(
+                        "execute_program select column layout",
+                        lambda selected=selected, candidate=candidate: self._session._context.EvalMult(
+                            selected, candidate._column_ciphertext
+                        ),
+                    )
+                )
+            elif len(shape) in (2, 3):
+                column_terms.clear()
+            while len(lhs_layout_terms) < len(candidate._gemm_lhs_rows):
+                lhs_layout_terms.append([])
+            while len(rhs_layout_terms) < len(candidate._gemm_rhs_batches):
+                rhs_layout_terms.append([])
+            for index, layout in enumerate(candidate._gemm_lhs_rows):
+                lhs_layout_terms[index].append(
+                    self._call(
+                        "execute_program select GEMM lhs layout",
+                        lambda selected=selected, layout=layout: self._session._context.EvalMult(
+                            selected, layout
+                        ),
+                    )
+                )
+            for index, layout in enumerate(candidate._gemm_rhs_batches):
+                rhs_layout_terms[index].append(
+                    self._call(
+                        "execute_program select GEMM rhs layout",
+                        lambda selected=selected, layout=layout: self._session._context.EvalMult(
+                            selected, layout
+                        ),
+                    )
+                )
+        depth = max(
+            max(candidate.depth_used for candidate in candidates),
+            max(selector_depths),
+        ) + 1
+        if depth > self._config.multiplicative_depth:
+            raise DepthBudgetError(
+                "execute_program select exceeds CKKS multiplicative-depth budget",
+                operation="execute_program select",
+                required_depth=depth,
+                configured_depth=self._config.multiplicative_depth,
+            )
+        return CKKSEncryptedTensor(
+            session_id=self._session.session_id,
+            shape=shape,
+            depth_used=depth,
+            _ciphertext=self._sum_ciphertexts(terms, "execute_program select"),
+            _column_ciphertext=(
+                None
+                if not column_terms
+                else self._sum_ciphertexts(column_terms, "execute_program select column layout")
+            ),
+            _gemm_lhs_rows=tuple(
+                self._sum_ciphertexts(layout, "execute_program select GEMM lhs layout")
+                for layout in lhs_layout_terms
+            ),
+            _gemm_rhs_batches=tuple(
+                self._sum_ciphertexts(layout, "execute_program select GEMM rhs layout")
+                for layout in rhs_layout_terms
+            ),
+        )
+
+    def _encrypt_control_tensor(self, tensor: PlainTensor) -> CKKSEncryptedTensor:
+        self._require_capacity(prod(tensor.shape), "encrypt control tensor")
+        return CKKSEncryptedTensor(
+            session_id=self._session.session_id,
+            shape=tensor.shape,
+            depth_used=0,
+            _ciphertext=self._encrypt_vector(tensor.values),
+        )
+
+    def _broadcast_slot(self, ciphertext: Any, slot: int, width: int) -> Any:
+        isolated = self._call(
+            "execute_program selector mask",
+            lambda: self._session._context.EvalMult(ciphertext, self._mask(slot)),
+        )
+        value = self._rotate(isolated, slot)
+        shift = 1
+        while shift < width:
+            rotated = self._rotate(value, -shift)
+            value = self._call(
+                "execute_program selector broadcast",
+                lambda value=value, rotated=rotated: self._session._context.EvalAdd(value, rotated),
+            )
+            shift *= 2
+        return value
+
+    def _mask(self, slot: int) -> Any:
+        if slot < 0 or slot >= self._config.batch_size:
+            raise ProviderConfigurationError(f"CKKS slot {slot} exceeds packed capacity")
+        plaintext = self._mask_cache.get(slot)
+        if plaintext is None:
+            values = [0.0] * self._config.batch_size
+            values[slot] = 1.0
+            plaintext = self._session._context.MakeCKKSPackedPlaintext(values)
+            self._mask_cache[slot] = plaintext
+        return plaintext
+
+    def _prefix_mask(self, width: int) -> Any:
+        if width <= 0 or width > self._config.batch_size:
+            raise ProviderConfigurationError("invalid CKKS prefix-mask width")
+        plaintext = self._prefix_mask_cache.get(width)
+        if plaintext is None:
+            plaintext = self._session._context.MakeCKKSPackedPlaintext(
+                [1.0] * width + [0.0] * (self._config.batch_size - width)
+            )
+            self._prefix_mask_cache[width] = plaintext
+        return plaintext
+
+    def _encrypt_broadcast_scalar(self, value: float) -> CKKSEncryptedTensor:
+        return CKKSEncryptedTensor(
+            session_id=self._session.session_id,
+            shape=(1,),
+            depth_used=0,
+            _ciphertext=self._encrypt_vector([value] * self._config.batch_size),
+        )
+
+    def _rotate(self, ciphertext: Any, steps: int) -> Any:
+        if steps == 0:
+            return ciphertext
+        direction = 1 if steps > 0 else -1
+        remaining = abs(steps)
+        shift = 1
+        result = ciphertext
+        while remaining:
+            if remaining & 1:
+                result = self._call(
+                    "rotate",
+                    lambda result=result, amount=direction * shift: self._session._context.EvalRotate(
+                        result, amount
+                    ),
+                )
+            remaining >>= 1
+            shift <<= 1
+        return result
+
+    def _sum_ciphertexts(self, values: Sequence[Any], operation: str) -> Any:
+        if not values:
+            raise ProviderConfigurationError(f"{operation} requires at least one ciphertext")
+        level = list(values)
+        while len(level) > 1:
+            level = [
+                level[index]
+                if index + 1 == len(level)
+                else self._call(
+                    operation,
+                    lambda lhs=level[index], rhs=level[index + 1]: self._session._context.EvalAdd(lhs, rhs),
+                )
+                for index in range(0, len(level), 2)
+            ]
+        return level[0]
+
+    def _require_capacity(self, size: int, operation: str) -> None:
+        if size > self._config.batch_size:
+            raise ProviderConfigurationError(
+                f"{operation} requires {size} CKKS slots, configured capacity is {self._config.batch_size}"
+            )
+
+    def _encrypt_gemm_lhs_rows(
+        self,
+        values: Sequence[float],
+        shape: tuple[int, ...],
+    ) -> tuple[Any, ...]:
+        batch, rows, shared = _matrix_shape(shape)
+        block_width = self._config.batch_size // shared
+        layouts = []
+        for batch_index in range(batch):
+            for row in range(rows):
+                offset = batch_index * rows * shared + row * shared
+                packed = [
+                    float(values[offset + inner])
+                    for inner in range(shared)
+                    for _ in range(block_width)
+                ]
+                layouts.append(self._encrypt_vector(packed))
+        return tuple(layouts)
+
+    def _encrypt_gemm_rhs_batches(
+        self,
+        values: Sequence[float],
+        shape: tuple[int, ...],
+    ) -> tuple[Any, ...]:
+        batch, shared, cols = _matrix_shape(shape)
+        block_width = self._config.batch_size // shared
+        if cols > block_width:
+            raise ProviderConfigurationError("GEMM rhs columns exceed the CKKS block width")
+        layouts = []
+        for batch_index in range(batch):
+            packed = [0.0] * (shared * block_width)
+            offset = batch_index * shared * cols
+            for inner in range(shared):
+                start = inner * block_width
+                packed[start : start + cols] = [
+                    float(value)
+                    for value in values[offset + inner * cols : offset + (inner + 1) * cols]
+                ]
+            layouts.append(self._encrypt_vector(packed))
+        return tuple(layouts)
+
+    def _gemm_blocked(
+        self,
+        lhs: CKKSEncryptedTensor,
+        rhs: CKKSEncryptedTensor,
+        output_shape: tuple[int, ...],
+        lhs_batch: int,
+        rhs_batch: int,
+        batch: int,
+        rows: int,
+        shared: int,
+        cols: int,
+    ) -> CKKSEncryptedTensor:
+        depth = max(lhs.depth_used, rhs.depth_used) + 2
+        if depth > self._config.multiplicative_depth:
+            raise DepthBudgetError(
+                "blocked gemm exceeds CKKS multiplicative-depth budget",
+                operation="gemm",
+                required_depth=depth,
+                configured_depth=self._config.multiplicative_depth,
+            )
+        block_width = self._config.batch_size // shared
+        row_terms = []
+        reduced_rows = []
+        output_rows = []
+        for batch_index in range(batch):
+            lhs_index = (0 if lhs_batch == 1 else batch_index) * rows
+            rhs_index = 0 if rhs_batch == 1 else batch_index
+            rhs_layout = rhs._gemm_rhs_batches[rhs_index]
+            for row in range(rows):
+                products = self._call(
+                    "blocked gemm multiply",
+                    lambda lhs_layout=lhs._gemm_lhs_rows[lhs_index + row], rhs_layout=rhs_layout: (
+                        self._session._context.EvalMult(lhs_layout, rhs_layout)
+                    ),
+                )
+                reduced = self._sum_blocks(products, block_width, shared)
+                output_row = self._call(
+                    "blocked gemm output mask",
+                    lambda reduced=reduced: self._session._context.EvalMult(
+                        reduced, self._prefix_mask(cols)
+                    ),
+                )
+                reduced_rows.append(reduced)
+                output_rows.append(output_row)
+                output_slot = (batch_index * rows + row) * cols
+                row_terms.append(self._rotate(output_row, -output_slot))
+        return CKKSEncryptedTensor(
+            session_id=self._session.session_id,
+            shape=output_shape,
+            depth_used=depth,
+            _ciphertext=self._sum_ciphertexts(row_terms, "blocked gemm row layout"),
+            _gemm_lhs_rows=self._derive_gemm_lhs_rows(reduced_rows, output_shape),
+            _gemm_rhs_batches=self._derive_gemm_rhs_batches(output_rows, output_shape),
+        )
+
+    def _sum_blocks(self, ciphertext: Any, block_width: int, count: int) -> Any:
+        def sum_power(source: Any, blocks: int) -> Any:
+            value = source
+            shift = 1
+            while shift < blocks:
+                rotated = self._rotate(value, shift * block_width)
+                value = self._call(
+                    "blocked gemm reduce",
+                    lambda value=value, rotated=rotated: self._session._context.EvalAdd(
+                        value, rotated
+                    ),
+                )
+                shift *= 2
+            return value
+
+        leading = 1 << (count.bit_length() - 1)
+        result = sum_power(ciphertext, leading)
+        offset = leading
+        remaining = count - leading
+        while remaining:
+            chunk = 1 << (remaining.bit_length() - 1)
+            tail = self._rotate(ciphertext, offset * block_width)
+            tail = sum_power(tail, chunk)
+            result = self._call(
+                "blocked gemm reduce",
+                lambda result=result, tail=tail: self._session._context.EvalAdd(result, tail),
+            )
+            offset += chunk
+            remaining -= chunk
+        return result
+
+    def _derive_gemm_lhs_rows(
+        self,
+        rows: Sequence[Any],
+        shape: tuple[int, ...],
+    ) -> tuple[Any, ...]:
+        if "lhs" not in self._packing_roles_by_shape.get(shape, set()):
+            return ()
+        _, _, shared = _matrix_shape(shape)
+        block_width = self._config.batch_size // shared
+        layouts = []
+        for row in rows:
+            terms = [
+                self._rotate(self._broadcast_slot(row, inner, block_width), -inner * block_width)
+                for inner in range(shared)
+            ]
+            layouts.append(self._sum_ciphertexts(terms, "derive GEMM lhs layout"))
+        return tuple(layouts)
+
+    def _derive_gemm_rhs_batches(
+        self,
+        rows: Sequence[Any],
+        shape: tuple[int, ...],
+    ) -> tuple[Any, ...]:
+        if "rhs" not in self._packing_roles_by_shape.get(shape, set()):
+            return ()
+        batch, shared, _ = _matrix_shape(shape)
+        block_width = self._config.batch_size // shared
+        layouts = []
+        for batch_index in range(batch):
+            batch_rows = rows[batch_index * shared : (batch_index + 1) * shared]
+            layouts.append(
+                self._sum_ciphertexts(
+                    [
+                        self._rotate(row, -inner * block_width)
+                        for inner, row in enumerate(batch_rows)
+                    ],
+                    "derive GEMM rhs layout",
+                )
+            )
+        return tuple(layouts)
+
+    def _binary_column_layout(
+        self,
+        operation: str,
+        lhs: CKKSEncryptedTensor,
+        rhs: CKKSEncryptedTensor,
+    ) -> Any | None:
+        if lhs._column_ciphertext is None and rhs._column_ciphertext is None:
+            return None
+        if lhs._column_ciphertext is None or rhs._column_ciphertext is None:
+            return None
+        evaluator = (
+            self._session._context.EvalAdd
+            if operation == "add"
+            else self._session._context.EvalMult
+        )
+        return self._call(
+            f"{operation} column layout",
+            lambda: evaluator(lhs._column_ciphertext, rhs._column_ciphertext),
+        )
+
+    def _binary_layouts(
+        self,
+        operation: str,
+        lhs: Sequence[Any],
+        rhs: Sequence[Any],
+    ) -> tuple[Any, ...]:
+        if not lhs and not rhs:
+            return ()
+        if len(lhs) != len(rhs):
+            return ()
+        evaluator = (
+            self._session._context.EvalAdd
+            if operation == "add"
+            else self._session._context.EvalMult
+        )
+        return tuple(
+            self._call(
+                f"{operation} GEMM layout",
+                lambda left=left, right=right: evaluator(left, right),
+            )
+            for left, right in zip(lhs, rhs)
+        )
 
     def _validate_pair(
         self,
@@ -352,16 +989,25 @@ class CKKSProvider:
         self,
         encrypted_program: CKKSEncryptedProgram,
     ) -> None:
+        if not isinstance(encrypted_program, CKKSEncryptedProgram):
+            raise ProviderConfigurationError("expected a CKKS packed program")
+        if encrypted_program.session_id != self._session.session_id:
+            raise ProviderConfigurationError("encrypted program session mismatch")
         try:
-            validate_encrypted_graph_program(
-                encrypted_program,
-                provider_id="ckks",
-                session_id=self._session.session_id,
+            expected_shapes = validate_encrypted_incidence_metadata(encrypted_program)
+        except Exception as exc:
+            raise ProviderConfigurationError(
+                f"encrypted program profile metadata is invalid: {exc}"
+            ) from exc
+        for name, shape in expected_shapes.items():
+            tensor = self._validate_tensor(
+                getattr(encrypted_program, name),
+                f"encrypted {name} tensor",
             )
-        except ProgramValidationError as exc:
-            raise ProviderConfigurationError(str(exc)) from exc
-        for name, encrypted_tensor in encrypted_program.encrypted_tensors.items():
-            self._validate_tensor(encrypted_tensor, f"encrypted program tensor {name!r}")
+            if tensor.shape != shape:
+                raise ProviderConfigurationError(f"encrypted {name} tensor shape mismatch")
+        for tensor in encrypted_program.encrypted_nonce_inputs:
+            self._validate_tensor(tensor, "encrypted nonce input")
 
     def _validate_execution_inputs(
         self,
@@ -370,289 +1016,19 @@ class CKKSProvider:
     ) -> dict[str, CKKSEncryptedTensor]:
         if set(inputs) != set(encrypted_program.input_ids):
             raise ProviderConfigurationError("encrypted execution input ids mismatch")
-        node_index = {node_id: idx for idx, node_id in enumerate(encrypted_program.node_ids)}
         values = {}
+        expected_shapes = dict(
+            zip(
+                encrypted_program.input_ids,
+                encrypted_program.input_shapes[: len(encrypted_program.input_ids)],
+            )
+        )
         for input_id, tensor in inputs.items():
             encrypted_tensor = self._validate_tensor(tensor, f"execute_program input {input_id!r}")
-            if encrypted_tensor.shape != encrypted_program.node_shapes[node_index[input_id]]:
+            if encrypted_tensor.shape != expected_shapes[input_id]:
                 raise ProviderConfigurationError(f"execute_program input {input_id!r} shape mismatch")
             values[input_id] = encrypted_tensor
         return values
-
-    def _encrypted_input_terms(
-        self,
-        encrypted_program: CKKSEncryptedProgram,
-        inputs: Mapping[str, CKKSEncryptedTensor],
-        node_index: int,
-        output_shape: tuple[int, ...],
-    ) -> list[CKKSEncryptedTensor]:
-        node_by_id = {node_id: idx for idx, node_id in enumerate(encrypted_program.node_ids)}
-        terms = []
-        for input_col, input_id in enumerate(encrypted_program.input_ids):
-            input_tensor = inputs[input_id]
-            if input_tensor.shape != output_shape:
-                continue
-            selector, selector_depth = self._program_scalar(
-                encrypted_program,
-                "input_selector",
-                node_index,
-                input_col,
-            )
-            terms.append(self._scale_by_ciphertext(selector, selector_depth, input_tensor, "execute_program"))
-        if encrypted_program.node_ids[node_index] in inputs:
-            expected_shape = encrypted_program.node_shapes[node_by_id[encrypted_program.node_ids[node_index]]]
-            if expected_shape != output_shape:
-                raise ProviderConfigurationError("encrypted input node shape mismatch")
-        return terms
-
-    def _encrypted_operation_terms(
-        self,
-        encrypted_program: CKKSEncryptedProgram,
-        values: list[CKKSEncryptedTensor],
-        node_index: int,
-        output_shape: tuple[int, ...],
-    ) -> list[CKKSEncryptedTensor]:
-        terms = []
-        for lhs_index, lhs in enumerate(values):
-            for rhs_index, rhs in enumerate(values):
-                weight, weight_depth = self._encrypted_pair_weight(
-                    encrypted_program,
-                    node_index,
-                    lhs_index,
-                    rhs_index,
-                )
-                terms.extend(
-                    self._weighted_candidates(
-                        encrypted_program,
-                        node_index,
-                        output_shape,
-                        lhs,
-                        rhs,
-                        weight,
-                        weight_depth,
-                    )
-                )
-        return terms
-
-    def _weighted_candidates(
-        self,
-        encrypted_program: CKKSEncryptedProgram,
-        node_index: int,
-        output_shape: tuple[int, ...],
-        lhs: CKKSEncryptedTensor,
-        rhs: CKKSEncryptedTensor,
-        pair_weight: Any,
-        pair_weight_depth: int,
-    ) -> list[CKKSEncryptedTensor]:
-        terms = []
-        if lhs.shape == output_shape and rhs.shape == output_shape:
-            add_opcode, add_depth = self._opcode_weight(encrypted_program, node_index, ProgramOp.ADD)
-            add_weight, add_weight_depth = self._multiply_ciphertexts(
-                pair_weight,
-                pair_weight_depth,
-                add_opcode,
-                add_depth,
-                "execute_program selector",
-            )
-            terms.append(
-                self._scale_by_ciphertext(
-                    add_weight,
-                    add_weight_depth,
-                    self.add(lhs, rhs),
-                    "execute_program add selector",
-                )
-            )
-
-            mul_opcode, mul_depth = self._opcode_weight(encrypted_program, node_index, ProgramOp.MUL)
-            mul_weight, mul_weight_depth = self._multiply_ciphertexts(
-                pair_weight,
-                pair_weight_depth,
-                mul_opcode,
-                mul_depth,
-                "execute_program selector",
-            )
-            terms.append(
-                self._scale_by_ciphertext(
-                    mul_weight,
-                    mul_weight_depth,
-                    self.mul(lhs, rhs),
-                    "execute_program mul selector",
-                )
-            )
-
-        try:
-            rows, _, cols = gemm_shape(lhs.shape, rhs.shape)
-        except ShapeMismatchError:
-            return terms
-        if (rows, cols) != output_shape:
-            return terms
-        gemm_opcode, gemm_depth = self._opcode_weight(encrypted_program, node_index, ProgramOp.GEMM)
-        gemm_weight, gemm_weight_depth = self._multiply_ciphertexts(
-            pair_weight,
-            pair_weight_depth,
-            gemm_opcode,
-            gemm_depth,
-            "execute_program selector",
-        )
-        terms.append(
-            self._scale_by_ciphertext(
-                gemm_weight,
-                gemm_weight_depth,
-                self.gemm(lhs, rhs),
-                "execute_program gemm selector",
-            )
-        )
-        return terms
-
-    def _encrypted_pair_weight(
-        self,
-        encrypted_program: CKKSEncryptedProgram,
-        node_index: int,
-        lhs_index: int,
-        rhs_index: int,
-    ) -> tuple[Any, int]:
-        lhs_selector, lhs_depth = self._program_scalar(encrypted_program, "lhs_selector", node_index, lhs_index)
-        rhs_selector, rhs_depth = self._program_scalar(encrypted_program, "rhs_selector", node_index, rhs_index)
-        selector_pair, selector_depth = self._multiply_ciphertexts(
-            lhs_selector,
-            lhs_depth,
-            rhs_selector,
-            rhs_depth,
-            "execute_program selector",
-        )
-        lhs_edge, lhs_edge_depth = self._program_scalar(encrypted_program, "adjacency", lhs_index, node_index)
-        rhs_edge, rhs_edge_depth = self._program_scalar(encrypted_program, "adjacency", rhs_index, node_index)
-        adjacency_pair, adjacency_depth = self._multiply_ciphertexts(
-            lhs_edge,
-            lhs_edge_depth,
-            rhs_edge,
-            rhs_edge_depth,
-            "execute_program adjacency",
-        )
-        return self._multiply_ciphertexts(
-            selector_pair,
-            selector_depth,
-            adjacency_pair,
-            adjacency_depth,
-            "execute_program adjacency selector",
-        )
-
-    def _encrypted_output(
-        self,
-        encrypted_program: CKKSEncryptedProgram,
-        values: list[CKKSEncryptedTensor],
-        output_row: int,
-    ) -> CKKSEncryptedTensor:
-        output_id = encrypted_program.output_ids[output_row]
-        output_shape = encrypted_program.node_shapes[encrypted_program.node_ids.index(output_id)]
-        terms = []
-        for node_index, value in enumerate(values):
-            if value.shape != output_shape:
-                continue
-            selector, selector_depth = self._program_scalar(
-                encrypted_program,
-                "output_selector",
-                output_row,
-                node_index,
-            )
-            terms.append(self._scale_by_ciphertext(selector, selector_depth, value, "execute_program output"))
-        return self._sum_or_zero(terms, output_shape, self._anchor_ciphertext(encrypted_program))
-
-    def _opcode_weight(
-        self,
-        encrypted_program: CKKSEncryptedProgram,
-        node_index: int,
-        op: ProgramOp,
-    ) -> tuple[Any, int]:
-        return self._program_scalar(encrypted_program, "opcode", node_index, _opcode_index(op))
-
-    def _program_scalar(
-        self,
-        encrypted_program: CKKSEncryptedProgram,
-        name: str,
-        row: int,
-        col: int,
-    ) -> tuple[Any, int]:
-        tensor = encrypted_program.encrypted_tensors[name]
-        _, cols = tensor.shape
-        return tensor._ciphertexts[row * cols + col], tensor.depth_used
-
-    def _scale_by_ciphertext(
-        self,
-        scalar: Any,
-        scalar_depth: int,
-        tensor: CKKSEncryptedTensor,
-        operation: str,
-    ) -> CKKSEncryptedTensor:
-        depth = self._next_depth_raw(operation, scalar_depth, tensor.depth_used)
-        return CKKSEncryptedTensor(
-            session_id=self._session.session_id,
-            shape=tensor.shape,
-            depth_used=depth,
-            _ciphertexts=tuple(
-                self._call(operation, lambda scalar=scalar, value=value: self._session._context.EvalMult(scalar, value))
-                for value in tensor._ciphertexts
-            ),
-        )
-
-    def _multiply_ciphertexts(
-        self,
-        lhs: Any,
-        lhs_depth: int,
-        rhs: Any,
-        rhs_depth: int,
-        operation: str,
-    ) -> tuple[Any, int]:
-        depth = self._next_depth_raw(operation, lhs_depth, rhs_depth)
-        return (
-            self._call(operation, lambda: self._session._context.EvalMult(lhs, rhs)),
-            depth,
-        )
-
-    def _sum_or_zero(
-        self,
-        terms: list[CKKSEncryptedTensor],
-        shape: tuple[int, ...],
-        anchor: Any,
-    ) -> CKKSEncryptedTensor:
-        if not terms:
-            zero = self._call("execute_program zero", lambda: self._session._context.EvalSub(anchor, anchor))
-            return CKKSEncryptedTensor(
-                session_id=self._session.session_id,
-                shape=shape,
-                depth_used=0,
-                _ciphertexts=tuple(zero for _ in range(prod(shape))),
-            )
-        result = terms[0]
-        for term in terms[1:]:
-            if term.shape != result.shape:
-                raise ProviderConfigurationError("execute_program attempted to sum mismatched shapes")
-            result = CKKSEncryptedTensor(
-                session_id=self._session.session_id,
-                shape=result.shape,
-                depth_used=max(result.depth_used, term.depth_used),
-                _ciphertexts=tuple(
-                    self._call("execute_program sum", lambda left=left, right=right: (
-                        self._session._context.EvalAdd(left, right)
-                    ))
-                    for left, right in zip(result._ciphertexts, term._ciphertexts)
-                ),
-            )
-        return result
-
-    def _anchor_ciphertext(self, encrypted_program: CKKSEncryptedProgram) -> Any:
-        return encrypted_program.encrypted_tensors["opcode"]._ciphertexts[0]
-
-    def _next_depth_raw(self, operation: str, lhs_depth: int, rhs_depth: int) -> int:
-        depth = max(lhs_depth, rhs_depth) + 1
-        if depth > self._config.multiplicative_depth:
-            raise DepthBudgetError(
-                f"{operation} exceeds CKKS multiplicative-depth budget",
-                operation=operation,
-                required_depth=depth,
-                configured_depth=self._config.multiplicative_depth,
-            )
-        return depth
 
     @staticmethod
     def _call(operation: str, fn: Any) -> Any:
@@ -662,8 +1038,6 @@ class CKKSProvider:
             raise
         except Exception as exc:
             raise ProviderConfigurationError(f"OpenFHE failed during {operation}: {exc}") from exc
-
-
 def _require_openfhe() -> Any:
     try:
         import openfhe  # type: ignore[import-not-found]
@@ -703,6 +1077,7 @@ def _fingerprint_payload(config: CKKSConfig) -> dict[str, object]:
         "multiplicative_depth": config.multiplicative_depth,
         "scaling_mod_size": config.scaling_mod_size,
         "first_mod_size": config.first_mod_size,
+        "batch_size": config.batch_size,
         "relative_tolerance": config.relative_tolerance,
         "absolute_tolerance": config.absolute_tolerance,
         "packing": config.packing,
@@ -711,25 +1086,81 @@ def _fingerprint_payload(config: CKKSConfig) -> dict[str, object]:
     }
 
 
-def _opcode_index(op: ProgramOp) -> int:
-    return {
-        ProgramOp.INPUT: 0,
-        ProgramOp.ADD: 1,
-        ProgramOp.MUL: 2,
-        ProgramOp.GEMM: 3,
-    }[op]
+def _column_major_values(
+    values: Sequence[float],
+    shape: tuple[int, ...],
+) -> tuple[float, ...] | None:
+    if len(shape) == 2:
+        batch, rows, cols = 1, shape[0], shape[1]
+    elif len(shape) == 3:
+        batch, rows, cols = shape
+    else:
+        return None
+    return tuple(
+        float(values[batch_index * rows * cols + row * cols + column])
+        for batch_index in range(batch)
+        for column in range(cols)
+        for row in range(rows)
+    )
+
+
+def _matrix_shape(shape: tuple[int, ...]) -> tuple[int, int, int]:
+    if len(shape) == 2:
+        return 1, shape[0], shape[1]
+    if len(shape) == 3:
+        return shape
+    raise ProviderConfigurationError("CKKS GEMM packing requires a rank-2 or rank-3 tensor")
 
 
 def _required_encrypted_graph_depth(program: PlainProgram) -> int:
-    depths: dict[str, int] = {}
-    for node in program.nodes:
-        if node.op == ProgramOp.INPUT:
-            depths[node.id] = 1
+    encoding = compile_nonce_graph(
+        program,
+        rng=random.Random(0),
+        profile=ExecutableProfile.derive_for_program(program),
+    )
+    return _required_encoding_depth(encoding)
+
+
+def _required_encoding_depth(encoding: ProgramEncoding) -> int:
+    depths: list[int] = []
+    for row, (output_shape, level) in enumerate(
+        zip(encoding.node_shapes, encoding.node_levels)
+    ):
+        prior = [index for index in range(row) if encoding.node_levels[index] < level]
+        operation = encoding.operations[row]
+        if operation == ProgramOp.INPUT:
+            depths.append(2)
             continue
-        lhs_depth = depths[node.inputs[0]]
-        rhs_depth = depths[node.inputs[1]]
-        candidate_depth = max(lhs_depth, rhs_depth)
-        if node.op in (ProgramOp.MUL, ProgramOp.GEMM):
-            candidate_depth += 1
-        depths[node.id] = max(3, candidate_depth) + 1
-    return max(depths[output_id] + 1 for output_id in program.output_ids)
+        operand_shapes = encoding.operand_shapes[row]
+        if operand_shapes is None:
+            raise ProviderConfigurationError("operation depth profile is missing operand shapes")
+        lhs_shape, rhs_shape = operand_shapes
+        lhs_depth = max(
+            depths[index] for index in prior if encoding.node_shapes[index] == lhs_shape
+        )
+        rhs_depth = max(
+            depths[index] for index in prior if encoding.node_shapes[index] == rhs_shape
+        )
+        selected_depth = max(lhs_depth, rhs_depth) + 1
+        operation_cost = {
+            ProgramOp.ADD: 0,
+            ProgramOp.MUL: 1,
+            ProgramOp.SELECT: 0,
+            ProgramOp.GEMM: 2,
+        }[operation]
+        depths.append(selected_depth + operation_cost)
+    output_depth = max(
+        max(
+            depths[row]
+            for row, shape in enumerate(encoding.node_shapes)
+            if shape == output_shape
+        )
+        for output_shape in encoding.output_shapes
+    )
+    return output_depth + 1
+
+
+def required_encrypted_graph_depth(program: PlainProgram) -> int:
+    """Public benchmark planner for CKKS-native adjacency-tensor execution."""
+
+    return _required_encrypted_graph_depth(program)

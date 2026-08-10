@@ -4,13 +4,19 @@ from __future__ import annotations
 
 import argparse
 import json
+import hashlib
+import os
+import random
 import statistics
 import sys
 import time
 from dataclasses import dataclass
+from math import prod
 from pathlib import Path
 from typing import Mapping, Sequence
 
+from ..library import ILCMode
+from .encoding import ExecutableProfile, ProgramEncoding, compile_nonce_graph
 from .errors import BenchmarkConfigurationError, MissingDependencyError
 from .metrics import BenchmarkResult, SCHEMA_VERSION, write_csv, write_json, write_stdout
 from .program import ProgramOp
@@ -22,6 +28,24 @@ from .validation import compare_outputs
 from .workloads import WORKLOAD_REGISTRY, WorkloadInstance
 
 _OUTPUT_FORMATS = frozenset({"json", "csv", "stdout"})
+_SAFE_CKKS_PACKED_SLOT_LIMIT = 4096
+# Depth 11 exhausted the local 32 GiB benchmark host before producing a receipt.
+# Reject deeper contexts rather than exposing an unsafe CLI bypass.
+_SAFE_CKKS_DEPTH_LIMIT = 10
+_ENV_ILC_OFFLINE_CONFIG = "ILC_OFFLINE_CONFIG_JSON"
+_COMPARISON_SCOPE = (
+    "client-local encrypted-program execution only; excludes provider setup, "
+    "compilation, trusted encryption/decryption, and protocol transport"
+)
+
+
+@dataclass(frozen=True)
+class ILCBenchmarkSettings:
+    """Deployment-supplied settings for experimental offline execution."""
+
+    scale_bits: int
+    setup_params: Mapping[str, object]
+    value_bound: int
 
 
 @dataclass(frozen=True)
@@ -60,6 +84,7 @@ def run_benchmark(
     config: BenchmarkConfig,
     providers: Mapping[str, ExecutableEncryptionProvider],
     runtime: ExecutableGraphRuntime | None = None,
+    provider_setup_times: Mapping[str, float] | None = None,
 ) -> list[BenchmarkResult]:
     missing = [provider_id for provider_id in config.provider_ids if provider_id not in providers]
     if missing:
@@ -69,10 +94,19 @@ def run_benchmark(
     for workload_id in config.workload_instance_ids:
         workload = WORKLOAD_REGISTRY[workload_id]
         reference = _reference_outputs(workload, graph_runtime)
+        compiled_runs = [
+            _compile_for_benchmark(workload, repeat_index)
+            for repeat_index in range(config.repeat)
+        ]
+        warmup = _compile_for_benchmark(workload, -1).encoding
         for provider_id in config.provider_ids:
             provider = providers[provider_id]
             provider.validate_program(workload.program)
-            timings = [_run_once(workload, provider, graph_runtime) for _ in range(config.repeat)]
+            _run_once(workload, provider, graph_runtime, warmup)
+            timings = [
+                _run_once(workload, provider, graph_runtime, compiled.encoding)
+                for compiled in compiled_runs
+            ]
             comparisons = [
                 compare_outputs(
                     timing.outputs,
@@ -85,6 +119,7 @@ def run_benchmark(
             encryption_times = [timing.encryption_time_s for timing in timings]
             execution_times = [timing.execution_time_s for timing in timings]
             decryption_times = [timing.decryption_time_s for timing in timings]
+            compilation_times = [compiled.elapsed_s for compiled in compiled_runs]
             encryption_mean = statistics.fmean(encryption_times)
             execution_mean = statistics.fmean(execution_times)
             decryption_mean = statistics.fmean(decryption_times)
@@ -96,13 +131,21 @@ def run_benchmark(
                     session_id=provider.session.session_id,
                     config_fingerprint=provider.session.config_fingerprint,
                     representation_type=timings[-1].representation_type,
+                    execution_profile_id=compiled_runs[-1].encoding.profile_id,
+                    execution_profile_scope=compiled_runs[-1].encoding.profile.scope,
+                    provider_setup_time_s=float((provider_setup_times or {}).get(provider_id, 0.0)),
+                    compilation_time_s=statistics.fmean(compilation_times),
                     encryption_time_s=encryption_mean,
                     execution_time_s=execution_mean,
+                    comparison_time_s=execution_mean,
+                    comparison_time_std_s=_std(execution_times),
+                    comparison_scope=_COMPARISON_SCOPE,
                     decryption_time_s=decryption_mean,
-                    total_time_s=encryption_mean + execution_mean + decryption_mean,
+                    total_time_s=statistics.fmean(compilation_times) + encryption_mean + execution_mean + decryption_mean,
                     encryption_time_std_s=_std(encryption_times),
                     execution_time_std_s=_std(execution_times),
                     decryption_time_std_s=_std(decryption_times),
+                    compilation_time_std_s=_std(compilation_times),
                     passed_validation=all(comparison.passed for comparison in comparisons),
                     max_absolute_error=max(comparison.max_absolute_error for comparison in comparisons),
                     absolute_tolerance=provider.absolute_tolerance,
@@ -110,8 +153,16 @@ def run_benchmark(
                     required_multiplicative_depth=workload.required_multiplicative_depth,
                     repeat=config.repeat,
                     logical_operation_count=sum(1 for node in workload.program.nodes if node.op != ProgramOp.INPUT),
+                    real_node_count=compiled_runs[-1].encoding.real_node_count,
+                    nonce_node_count=compiled_runs[-1].encoding.nonce_node_count,
+                    augmented_node_count=len(compiled_runs[-1].encoding.row_ids),
+                    adjacency_shape=compiled_runs[-1].encoding.tensors["adjacency"].shape,
                     output_shapes={key: value.shape for key, value in timings[-1].outputs.items()},
                     primitive_operation_count_estimate=_primitive_counts(workload),
+                    interpreter_operation_count=provider.interpreter_operation_count(
+                        compiled_runs[-1].encoding
+                    ),
+                    provider_metadata=provider.benchmark_metadata,
                 )
             )
     return results
@@ -126,26 +177,35 @@ class _RunTiming:
     representation_type: str
 
 
+@dataclass(frozen=True)
+class _CompiledRun:
+    encoding: ProgramEncoding
+    elapsed_s: float
+
+
 def _run_once(
     workload: WorkloadInstance,
     provider: ExecutableEncryptionProvider,
     runtime: ExecutableGraphRuntime,
+    encoding: ProgramEncoding | None = None,
 ) -> _RunTiming:
     start = time.perf_counter()
+    encrypted_program = provider.encrypt_program(
+        workload.program,
+        assume_validated=True,
+        encoding=encoding,
+    )
     encrypted_inputs = {
         input_id: provider.encrypt_tensor(tensor)
         for input_id, tensor in workload.plain_inputs.items()
     }
-    encrypted_program = provider.encrypt_program(workload.program, assume_validated=True)
     encryption_time = time.perf_counter() - start
 
     start = time.perf_counter()
     artifact = runtime.execute(
         provider,
-        workload.program,
         encrypted_program,
         encrypted_inputs,
-        validate_program=False,
     )
     execution_time = time.perf_counter() - start
 
@@ -158,6 +218,20 @@ def _run_once(
 def _reference_outputs(workload: WorkloadInstance, runtime: ExecutableGraphRuntime) -> dict[str, PlainTensor]:
     provider = PlaintextProvider()
     return _run_once(workload, provider, runtime).outputs
+
+
+def _compile_for_benchmark(workload: WorkloadInstance, repeat_index: int) -> _CompiledRun:
+    seed = hashlib.sha256(
+        f"ilc-executable-benchmark-v2:{workload.workload_instance_id}:{repeat_index}".encode()
+    ).digest()
+    start = time.perf_counter()
+    profile = ExecutableProfile.derive_for_program(workload.program)
+    encoding = compile_nonce_graph(
+        workload.program,
+        rng=random.Random(int.from_bytes(seed)),
+        profile=profile,
+    )
+    return _CompiledRun(encoding=encoding, elapsed_s=time.perf_counter() - start)
 
 
 def _primitive_counts(workload: WorkloadInstance) -> dict[str, int]:
@@ -175,6 +249,8 @@ def _primitive_counts(workload: WorkloadInstance) -> dict[str, int]:
             _, n = rhs
             counts["ciphertext_mul"] += m * k * n
             counts["ciphertext_add"] += m * n * max(k - 1, 0)
+        elif node.op == ProgramOp.SELECT:
+            pass
         shapes[node.id] = node.output_shape
     return counts
 
@@ -183,22 +259,123 @@ def _std(values: list[float]) -> float | None:
     return None if len(values) == 1 else float(statistics.stdev(values))
 
 
-def _provider_factories(provider_ids: Sequence[str]) -> dict[str, ExecutableEncryptionProvider]:
+def _load_ilc_benchmark_settings(scale_bits: int) -> ILCBenchmarkSettings:
+    raw = os.environ.get(_ENV_ILC_OFFLINE_CONFIG)
+    if not raw:
+        raise BenchmarkConfigurationError(
+            f"ILC benchmark requires the deployment-supplied {_ENV_ILC_OFFLINE_CONFIG}"
+        )
+    try:
+        config = json.loads(raw)
+        setup_params = config["setup_params"]
+        value_bound = int(config["value_bound"])
+    except (KeyError, TypeError, ValueError, json.JSONDecodeError) as cause:
+        raise BenchmarkConfigurationError(
+            f"invalid {_ENV_ILC_OFFLINE_CONFIG}"
+        ) from cause
+    if not isinstance(setup_params, dict) or not setup_params or value_bound <= 0:
+        raise BenchmarkConfigurationError(
+            f"invalid {_ENV_ILC_OFFLINE_CONFIG}"
+        )
+    return ILCBenchmarkSettings(
+        scale_bits=scale_bits,
+        setup_params=setup_params,
+        value_bound=value_bound,
+    )
+
+
+def _provider_factories(
+    provider_ids: Sequence[str],
+    workload_ids: Sequence[str],
+    *,
+    allow_experimental_ilc: bool,
+    ilc_scale_bits: int,
+) -> tuple[dict[str, ExecutableEncryptionProvider], dict[str, float]]:
     providers: dict[str, ExecutableEncryptionProvider] = {}
+    setup_times: dict[str, float] = {}
     for provider_id in provider_ids:
+        start = time.perf_counter()
         if provider_id == "plaintext":
             providers[provider_id] = PlaintextProvider()
         elif provider_id == "ckks":
-            from .providers.ckks import CKKSConfig, CKKSProvider
+            from .providers.ckks import CKKSConfig, CKKSProvider, required_encrypted_graph_depth
 
-            providers[provider_id] = CKKSProvider(CKKSConfig())
+            depth = max(required_encrypted_graph_depth(WORKLOAD_REGISTRY[value].program) for value in workload_ids)
+            packed_slots = _required_ckks_slots(workload_ids)
+            if (
+                depth > _SAFE_CKKS_DEPTH_LIMIT
+                or packed_slots > _SAFE_CKKS_PACKED_SLOT_LIMIT
+            ):
+                raise BenchmarkConfigurationError(
+                    "packed CKKS resource preflight rejected the selected workloads: "
+                    f"depth={depth}, packed_slots={packed_slots}"
+                )
+            providers[provider_id] = CKKSProvider(
+                CKKSConfig(
+                    multiplicative_depth=depth,
+                    batch_size=_next_power_of_two(packed_slots),
+                )
+            )
         elif provider_id == "ilc":
             from .providers.ilc import ILCConfig, ILCProvider
 
-            providers[provider_id] = ILCProvider.from_environment(ILCConfig())
+            if not allow_experimental_ilc:
+                raise BenchmarkConfigurationError(
+                    "--provider ilc requires --allow-experimental-ilc; "
+                    "the experimental offline mode has no IND-CPA claim"
+                )
+            settings = _load_ilc_benchmark_settings(ilc_scale_bits)
+            providers[provider_id] = ILCProvider.from_environment(
+                ILCConfig(
+                    scale_bits=ilc_scale_bits,
+                    mode=ILCMode.OFFLINE,
+                    allow_experimental=True,
+                    metric_encryption="aes256",
+                    payload_dims=_required_payload_slots(workload_ids),
+                    value_bound=settings.value_bound,
+                    setup_params=dict(settings.setup_params),
+                )
+            )
         else:
             raise BenchmarkConfigurationError(f"unknown provider {provider_id!r}")
-    return providers
+        setup_times[provider_id] = time.perf_counter() - start
+    return providers, setup_times
+
+
+def _required_payload_slots(workload_ids: Sequence[str]) -> int:
+    required = 1
+    for workload_id in workload_ids:
+        workload = WORKLOAD_REGISTRY[workload_id]
+        encoding = compile_nonce_graph(
+            workload.program,
+            profile=ExecutableProfile.derive_for_program(workload.program),
+        )
+        required = max(required, prod(encoding.tensors["adjacency"].shape))
+        required = max(required, *(prod(shape) for shape in encoding.node_shapes))
+    return required
+
+
+def _required_ckks_slots(workload_ids: Sequence[str]) -> int:
+    required = max(
+        1,
+        *(
+            prod(node.output_shape)
+            for workload_id in workload_ids
+            for node in WORKLOAD_REGISTRY[workload_id].program.nodes
+        ),
+    )
+    for workload_id in workload_ids:
+        program = WORKLOAD_REGISTRY[workload_id].program
+        encoding = compile_nonce_graph(
+            program,
+            profile=ExecutableProfile.derive_for_program(program),
+        )
+        required = max(required, prod(encoding.tensors["adjacency"].shape))
+    return required
+
+
+def _next_power_of_two(value: int) -> int:
+    return 1 << max(0, value - 1).bit_length()
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -209,6 +386,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--output-format", choices=sorted(_OUTPUT_FORMATS), default="json")
     parser.add_argument("--output-path", default=None)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--allow-experimental-ilc", action="store_true")
+    # Eighteen fraction bits keep the executable benchmark within the provider's
+    # tolerance while remaining inside the deployment's validated settings.
+    parser.add_argument("--ilc-scale-bits", type=int, default=18)
     args = parser.parse_args(argv)
 
     config = BenchmarkConfig(
@@ -226,11 +407,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         _write_output(message + "\n", config.output_path)
         return 0
     try:
-        providers = _provider_factories(config.provider_ids)
+        providers, setup_times = _provider_factories(
+            config.provider_ids,
+            config.workload_instance_ids,
+            allow_experimental_ilc=args.allow_experimental_ilc,
+            ilc_scale_bits=args.ilc_scale_bits,
+        )
     except MissingDependencyError as exc:
         _write_skip(config, str(exc))
         return 0
-    results = run_benchmark(config, providers)
+    except BenchmarkConfigurationError as exc:
+        sys.stderr.write(f"benchmark configuration error: {exc}\n")
+        return 2
+    results = run_benchmark(config, providers, provider_setup_times=setup_times)
     destination = Path(config.output_path) if config.output_path else sys.stdout
     if config.output_format == "json":
         write_json(results, destination)
