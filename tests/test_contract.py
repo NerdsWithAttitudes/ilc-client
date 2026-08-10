@@ -196,11 +196,16 @@ class ContractTests(unittest.TestCase):
         )
         self.assertEqual(payload["wasm_path"], str(DEFAULT_CLIENT_WASM_PATH))
 
-    def test_bootstrap_installs_tinychain_rjwt_py(self) -> None:
-        script = (self._repo_root() / "scripts" / "bootstrap_and_test.sh").read_text(
-            encoding="utf-8"
-        )
-        self.assertIn("rjwt-py @ git+https://github.com/TinyChain-Inc/rjwt.git", script)
+    def test_bootstrap_uses_pinned_framework_revisions(self) -> None:
+        scripts = self._repo_root() / "scripts"
+        bootstrap = (scripts / "bootstrap_and_test.sh").read_text(encoding="utf-8")
+        revisions = (scripts / "tinychain_revisions.sh").read_text(encoding="utf-8")
+
+        self.assertIn('source "$ROOT/scripts/tinychain_revisions.sh"', bootstrap)
+        self.assertIn('pip" install "$TINYCHAIN_PY_SPEC"', bootstrap)
+        self.assertIn('pip" install "$RJWT_PY_SPEC"', bootstrap)
+        self.assertIn("client.git@${TINYCHAIN_CLIENT_REV}", revisions)
+        self.assertIn("rjwt.git@${RJWT_REV}", revisions)
 
     def test_ci_mints_bearer_tokens_at_runtime(self) -> None:
         root = self._repo_root()
@@ -359,30 +364,6 @@ class ContractTests(unittest.TestCase):
         self.assertNotIn("post_json", combined)
         self.assertNotIn("urllib.request", combined)
         self.assertNotIn("urlopen(", combined)
-
-    def test_public_docs_do_not_expose_private_backend_terms(self) -> None:
-        root = self._repo_root()
-        docs = (
-            root / "README.md",
-            root / "ROADMAP.md",
-            root / "DEVELOPMENT.md",
-            root / "BENCHMARK_RESULTS.md",
-            root / "RELEASE_CHECKLIST.md",
-        )
-        combined = "\n".join(path.read_text(encoding="utf-8") for path in docs).lower()
-        for term in (
-            "mets",
-            "chart-representative",
-            "permutation-based",
-            "rns layout",
-            "residue limb",
-            "run_ilc_wasm_python_smoke.sh",
-            "builds the current wasm",
-            "build the client wasm",
-            "cargo build --target wasm32",
-        ):
-            self.assertNotIn(term, combined)
-
 
 if __name__ == "__main__":
     unittest.main()

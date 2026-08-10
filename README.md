@@ -358,7 +358,7 @@ ILC environment. Run the ILC profile separately, then run each CKKS workload in
 a fresh process. The benchmark derives graph randomness deterministically from
 the workload and repetition, so separate provider processes still receive the
 same logical graph, nonce values, and inputs. Fresh CKKS processes release each
-OpenFHE context before the next workload and avoid cumulative host-memory use.
+OpenFHE context before the next workload and isolate workload measurements.
 
 ```bash
 python -m ilc.executable.benchmark \
@@ -378,8 +378,7 @@ python -m ilc.executable.benchmark \
 ```
 
 Repeat the CKKS command in a new process for each remaining workload. The CLI
-rejects CKKS workloads whose resource estimate is unsafe for a development
-host.
+rejects CKKS workloads that exceed its configured resource estimate.
 
 ILC encryption crosses the trusted-server route while CKKS encryption runs in
 the local OpenFHE process. End-to-end encryption time therefore includes ILC

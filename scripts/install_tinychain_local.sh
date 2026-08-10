@@ -3,6 +3,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
+source "$ROOT/scripts/tinychain_revisions.sh"
 
 VENV_DIR="${VENV_DIR:-.venv}"
 if [[ "$VENV_DIR" = /* ]]; then
@@ -44,14 +45,29 @@ cleanup() {
 }
 trap cleanup EXIT
 
-git clone --depth 1 https://github.com/TinyChain-Inc/client.git "$TMP_DIR/client"
-git clone --depth 1 https://github.com/TinyChain-Inc/tc-server.git "$TMP_DIR/tc-server"
-git clone --depth 1 https://github.com/TinyChain-Inc/tc-ir.git "$TMP_DIR/tc-ir"
-git clone --depth 1 https://github.com/TinyChain-Inc/tc-state.git "$TMP_DIR/tc-state"
-git clone --depth 1 https://github.com/TinyChain-Inc/tc-value.git "$TMP_DIR/tc-value"
+clone_framework_repo() {
+  local name="$1"
+  local revision="$2"
+  local destination="$3"
+
+  git init -q "$destination"
+  git -C "$destination" remote add origin "https://github.com/TinyChain-Inc/$name.git"
+  git -C "$destination" fetch -q --depth 1 origin "$revision"
+  git -C "$destination" checkout -q --detach FETCH_HEAD
+}
+
+# Keep this revision set aligned with the validated TinyChain submodules in the
+# parent ILC repository. Independent repository heads are not a release unit.
+clone_framework_repo client "$TINYCHAIN_CLIENT_REV" "$TMP_DIR/client"
+clone_framework_repo tc-server "$TINYCHAIN_SERVER_REV" "$TMP_DIR/tc-server"
+clone_framework_repo tc-ir "$TINYCHAIN_IR_REV" "$TMP_DIR/tc-ir"
+clone_framework_repo tc-state "$TINYCHAIN_STATE_REV" "$TMP_DIR/tc-state"
+clone_framework_repo tc-value "$TINYCHAIN_VALUE_REV" "$TMP_DIR/tc-value"
+clone_framework_repo tc-wasm "$TINYCHAIN_WASM_REV" "$TMP_DIR/tc-wasm"
+
 mkdir -p "$TMP_DIR/deps"
-git clone --depth 1 https://github.com/TinyChain-Inc/pathlink.git "$TMP_DIR/deps/pathlink"
-git clone --depth 1 https://github.com/TinyChain-Inc/rjwt.git "$TMP_DIR/deps/rjwt"
+clone_framework_repo pathlink "$PATHLINK_REV" "$TMP_DIR/deps/pathlink"
+clone_framework_repo rjwt "$RJWT_REV" "$TMP_DIR/deps/rjwt"
 
 (
   cd "$TMP_DIR/client/rust"

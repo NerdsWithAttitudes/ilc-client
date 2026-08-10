@@ -3,6 +3,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
+source "$ROOT/scripts/tinychain_revisions.sh"
 
 VENV_DIR="${VENV_DIR:-.venv}"
 SERVER="${ILC_INTEGRATION_SERVER:-}"
@@ -73,7 +74,7 @@ fi
 if [[ ! -x "$VENV_DIR/bin/python" ]]; then
   python3 -m venv "$VENV_DIR"
   "$VENV_DIR/bin/python" -m pip install --upgrade pip
-  "$VENV_DIR/bin/pip" install "tinychain @ git+https://github.com/TinyChain-Inc/client.git#subdirectory=py"
+  "$VENV_DIR/bin/pip" install "$TINYCHAIN_PY_SPEC"
   "$VENV_DIR/bin/pip" install -e .
 fi
 
@@ -85,6 +86,12 @@ export TC_PUBLIC_KEY_B64="$PUBKEY"
 export TC_TOKEN_HOST="$TOKEN_HOST"
 export ILC_INTEGRATION_SERVER="$SERVER"
 export ILC_WASM_PATH="$WASM_PATH"
+
+if [[ -z "${ILC_LOCAL_DATA_DIR:-}" ]]; then
+  ILC_LOCAL_DATA_DIR="$(mktemp -d)"
+  trap 'rm -rf "$ILC_LOCAL_DATA_DIR"' EXIT
+fi
+export ILC_LOCAL_DATA_DIR
 
 "$VENV_DIR/bin/python" examples/abc.py \
   --server "$SERVER" \

@@ -45,7 +45,8 @@ jobs:
     - name: Install token minting dependency
       run: |
         python -m pip install --upgrade pip
-        pip install "rjwt-py @ git+https://github.com/TinyChain-Inc/rjwt.git#subdirectory=rjwt-py"
+        source scripts/tinychain_revisions.sh
+        pip install "$RJWT_PY_SPEC"
     - name: Mint live smoke bearer tokens
       env:
         TC_FALCON512_SECRET_KEY_B64: ${{ secrets.TC_FALCON512_SECRET_KEY_B64 }}
@@ -105,7 +106,8 @@ jobs:
     - name: Install dependencies (with OpenFHE)
       run: |
         python -m pip install --upgrade pip
-        pip install "tinychain @ git+https://github.com/TinyChain-Inc/client.git#subdirectory=py"
+        source scripts/tinychain_revisions.sh
+        pip install "$TINYCHAIN_PY_SPEC"
         pip install -e ".[ckks]"
         pip install pytest
     - name: Verify OpenFHE import (fail-closed; avoids a false-green skip)

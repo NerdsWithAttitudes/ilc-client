@@ -60,10 +60,9 @@ service while CKKS encryption is in-process:
 | `mnist_linear_v1_b16` | CKKS | 0.447 | 0.962 | 30.526 | 0.006 |
 
 `add_chain` contains four additions over five vector inputs. Its augmented
-graph has 14 nodes and a `14 x 28` adjacency tensor. This replaces the former
-eight-add stress workload, whose depth-11 CKKS context exceeded the resources
-of this host. The smaller workload retains chained execution while keeping the
-standard comparison reproducible on a development machine.
+graph has 14 nodes and a `14 x 28` adjacency tensor. This bounded workload
+retains chained execution while keeping the standard comparison reproducible
+across providers.
 
 The current implementation uses load-bearing encrypted adjacency, encrypted
 branch incidence, and encrypted input/output routing. The evaluator sees the
@@ -106,5 +105,5 @@ PYTHONPATH=src .venv/bin/python -m ilc.executable.benchmark \
 ```
 
 Repeat the command for `add_chain`, `mul_chain`, `gemm_chain_small`, and
-`mnist_linear_v1_b1`. Do not run concurrent CKKS benchmark processes on a
-development host.
+`mnist_linear_v1_b1`. Run each CKKS workload in a separate process so its
+OpenFHE context is released before the next measurement.

@@ -80,8 +80,9 @@ def _write_github_env(runtime_token: str, install_token: str) -> None:
     if not github_env:
         return
 
-    print(f"::add-mask::{runtime_token}")
-    print(f"::add-mask::{install_token}")
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        print(f"::add-mask::{runtime_token}")
+        print(f"::add-mask::{install_token}")
     with open(github_env, "a", encoding="utf-8") as handle:
         handle.write(f"TC_BEARER_TOKEN={runtime_token}\n")
         handle.write(f"TC_INSTALL_BEARER_TOKEN={install_token}\n")

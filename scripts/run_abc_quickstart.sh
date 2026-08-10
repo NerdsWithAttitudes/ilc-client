@@ -3,6 +3,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
+source "$ROOT/scripts/tinychain_revisions.sh"
 
 VENV_DIR="${VENV_DIR:-.venv}"
 PYTHON_BIN="${PYTHON_BIN:-python3}"
@@ -43,8 +44,8 @@ fi
 if [[ ! -x "$VENV_DIR/bin/python" ]]; then
   "$PYTHON_BIN" -m venv "$VENV_DIR"
   "$VENV_DIR/bin/python" -m pip install --upgrade pip
-  "$VENV_DIR/bin/pip" install "tinychain @ git+https://github.com/TinyChain-Inc/client.git#subdirectory=py"
-  "$VENV_DIR/bin/pip" install "rjwt-py @ git+https://github.com/TinyChain-Inc/rjwt.git#subdirectory=rjwt-py"
+  "$VENV_DIR/bin/pip" install "$TINYCHAIN_PY_SPEC"
+  "$VENV_DIR/bin/pip" install "$RJWT_PY_SPEC"
   "$VENV_DIR/bin/pip" install -e .
 fi
 
