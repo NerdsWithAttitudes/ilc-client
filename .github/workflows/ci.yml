@@ -10,13 +10,17 @@ on:
 
 jobs:
   contract:
-    name: Contract Tests
+    name: Contract Tests (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.14"]
     steps:
     - uses: actions/checkout@v4
     - uses: actions/setup-python@v5
       with:
-        python-version: "3.12"
+        python-version: ${{ matrix.python-version }}
     - name: Bootstrap and run tests
       run: ./scripts/bootstrap_and_test.sh
     - name: Dry-run example
