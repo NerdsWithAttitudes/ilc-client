@@ -90,16 +90,18 @@ class PlainProgram:
         for node in self.nodes:
             if node.id in seen:
                 raise ProgramValidationError(f"duplicate node id {node.id!r}")
-            seen.add(node.id)
             if node.op == ProgramOp.INPUT and node.inputs:
                 raise ProgramValidationError(f"INPUT node {node.id!r} must not have inputs")
             if node.op != ProgramOp.INPUT and not node.inputs:
                 raise ProgramValidationError(f"node {node.id!r} must have inputs")
+            # Resolve inputs against the nodes declared before this one, so a node
+            # naming itself is rejected here rather than reaching shape validation.
             for input_id in node.inputs:
                 if input_id not in seen:
                     raise ProgramValidationError(
                         f"node {node.id!r}: input {input_id!r} is not yet defined"
                     )
+            seen.add(node.id)
         actual_inputs = {node.id for node in self.nodes if node.op == ProgramOp.INPUT}
         if set(self.input_ids) != actual_inputs:
             raise ProgramValidationError(

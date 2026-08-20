@@ -20,6 +20,7 @@ from ilc.executable import (
     PlainTensor,
     ProgramNode,
     ProgramOp,
+    ProgramValidationError,
     ShapeMismatchError,
     UnsupportedOperationError,
     compare_outputs,
@@ -55,6 +56,60 @@ def test_plain_tensor_validates_shape_size() -> None:
     assert PlainTensor(values=(1.0, 2.0), shape=(2,)).values == (1.0, 2.0)
     with pytest.raises(ShapeMismatchError):
         PlainTensor(values=(1.0,), shape=(2,))
+
+
+def test_program_rejects_self_referential_node() -> None:
+    with pytest.raises(ProgramValidationError, match="is not yet defined"):
+        PlainProgram(
+            id="self_referential_add",
+            nodes=(
+                _input("x0", (2,)),
+                _op("loop", ProgramOp.ADD, ("x0", "loop"), (2,)),
+            ),
+            input_ids=("x0",),
+            output_ids=("loop",),
+        )
+
+    with pytest.raises(ProgramValidationError, match="is not yet defined"):
+        PlainProgram(
+            id="self_referential_gemm",
+            nodes=(
+                _input("a", (2, 2)),
+                _op("loop", ProgramOp.GEMM, ("loop", "a"), (2, 2)),
+            ),
+            input_ids=("a",),
+            output_ids=("loop",),
+        )
+
+
+def test_program_rejects_forward_reference() -> None:
+    with pytest.raises(ProgramValidationError, match="is not yet defined"):
+        PlainProgram(
+            id="forward_reference",
+            nodes=(
+                _input("x0", (2,)),
+                _op("early", ProgramOp.ADD, ("x0", "late"), (2,)),
+                _op("late", ProgramOp.ADD, ("x0", "x0"), (2,)),
+            ),
+            input_ids=("x0",),
+            output_ids=("early",),
+        )
+
+
+def test_program_allows_one_node_as_both_operands() -> None:
+    program = PlainProgram(
+        id="doubled",
+        nodes=(
+            _input("x0", (2,)),
+            _op("d", ProgramOp.ADD, ("x0", "x0"), (2,)),
+        ),
+        input_ids=("x0",),
+        output_ids=("d",),
+    )
+    provider = PlaintextProvider()
+    inputs = {"x0": provider.encrypt_tensor(PlainTensor((1.5, 2.5), (2,)))}
+    artifact = ExecutableGraphRuntime().execute(provider, program, provider.encrypt_program(program), inputs)
+    assert provider.decrypt_tensor(artifact.outputs["d"]).values == pytest.approx((3.0, 5.0))
 
 
 def test_plaintext_provider_runtime_add_mul_gemm() -> None:
