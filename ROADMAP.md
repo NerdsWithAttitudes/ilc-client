@@ -207,10 +207,10 @@ Follow-up work:
 - Validate the same arithmetic smoke workloads as CKKS while keeping the
   provider-specific leakage statements distinct.
 
-2. CKKS execution (completed)
+2. CKKS execution correctness (completed; matched measurement pending)
 - Use the provider's native tensor representation and arithmetic operations.
-- Record benchmark results with explicit machine, leakage, and OpenFHE
-  configuration metadata.
+- Remeasure both providers under the matched equal-workload protocol before
+  recording results with explicit machine, leakage, and OpenFHE metadata.
 
 3. Deployment-owned offline configuration (completed)
 - Keep private representation and tuning parameters outside the public client.

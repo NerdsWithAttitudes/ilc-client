@@ -67,6 +67,7 @@ class PlaintextProvider:
             "provider": "plaintext",
             "security_status": "reference only",
             "encryption_boundary": "in-process identity",
+            "operation_count_scope": "logical plaintext node dispatches only",
         }
 
     def validate_program(self, program: PlainProgram) -> None:
@@ -163,7 +164,13 @@ class PlaintextProvider:
         left, right = self._validate_pair(lhs, rhs, "mul", same_shape=True)
         return self.encrypt_tensor(elementwise_plain(left._plain, right._plain, "mul"))
 
-    def gemm(self, lhs: PlaintextEncryptedTensor, rhs: PlaintextEncryptedTensor) -> PlaintextEncryptedTensor:
+    def gemm(
+        self,
+        lhs: PlaintextEncryptedTensor,
+        rhs: PlaintextEncryptedTensor,
+        *,
+        recursive: bool = True,
+    ) -> PlaintextEncryptedTensor:
         left, right = self._validate_pair(lhs, rhs, "gemm", same_shape=False)
         return self.encrypt_tensor(gemm_plain(left._plain, right._plain))
 

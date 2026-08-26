@@ -8,7 +8,7 @@ if [[ "$ENABLE" != "1" ]]; then
 fi
 
 missing=()
-for key in ILC_INTEGRATION_SERVER ILC_CLIENT_WASM_SHA256 TC_BEARER_TOKEN TC_INSTALL_BEARER_TOKEN TC_PUBLIC_KEY_B64 TC_TOKEN_HOST TC_ACTOR_ID; do
+for key in ILC_INTEGRATION_SERVER ILC_CLIENT_WASM_SHA256 ILC_OFFLINE_CONFIG_JSON TC_BEARER_TOKEN TC_INSTALL_BEARER_TOKEN TC_EVALUATOR_BEARER_TOKEN TC_PUBLIC_KEY_B64 TC_TOKEN_HOST TC_ACTOR_ID; do
   if [[ -z "${!key:-}" ]]; then
     missing+=("$key")
   fi
@@ -19,7 +19,7 @@ if [[ ${#missing[@]} -gt 0 ]]; then
   exit 1
 fi
 
-for token_var in TC_BEARER_TOKEN TC_INSTALL_BEARER_TOKEN; do
+for token_var in TC_BEARER_TOKEN TC_INSTALL_BEARER_TOKEN TC_EVALUATOR_BEARER_TOKEN; do
   token_value="${!token_var}"
   if [[ "$token_value" =~ ^[[:space:]]*[Bb]earer[[:space:]]+ ]]; then
     echo "error: ${token_var} must be the raw RJWT token, not an Authorization header" >&2
@@ -42,6 +42,10 @@ import json
 import os
 import sys
 import time
+
+# This is a fail-fast structural and scope check only. Cryptographic signature
+# verification is performed by the authenticated service when each token is
+# presented; decoding claims here is not a substitute for that verification.
 
 public_key = os.environ["TC_PUBLIC_KEY_B64"].strip()
 try:
@@ -82,7 +86,12 @@ def collect_lib_claims(payload: dict, seen: set[str] | None = None) -> set[str]:
         collect_lib_claims(decode_jwt_payload(inherit, "inherited token"), seen)
     return seen
 
-def validate_token_claims(env_name: str, *, required_libs: tuple[str, ...]) -> None:
+def validate_token_claims(
+    env_name: str,
+    *,
+    required_libs: tuple[str, ...],
+    forbidden_libs: tuple[str, ...] = (),
+) -> None:
     label = env_name
     payload = decode_jwt_payload(os.environ[env_name], label)
     expected_actor = os.environ["TC_ACTOR_ID"]
@@ -116,11 +125,31 @@ def validate_token_claims(env_name: str, *, required_libs: tuple[str, ...]) -> N
             f"error: {label} missing required library claim(s): {', '.join(missing)}; "
             f"decoded claims: {formatted_claims}"
         )
+    normalized_claims = {claim.rstrip("/") for claim in claims}
+    forbidden = [lib for lib in forbidden_libs if lib.rstrip("/") in normalized_claims]
+    if forbidden:
+        raise SystemExit(
+            f"error: {label} contains forbidden library claim(s): {', '.join(forbidden)}"
+        )
 
 token_host = os.environ["TC_TOKEN_HOST"].rstrip("/")
 client_lib = "/lib/applied-physics/ilc_client/0.1.0"
 validate_token_claims("TC_BEARER_TOKEN", required_libs=(token_host,))
 validate_token_claims("TC_INSTALL_BEARER_TOKEN", required_libs=(token_host, client_lib))
+validate_token_claims(
+    "TC_EVALUATOR_BEARER_TOKEN",
+    required_libs=(client_lib,),
+    forbidden_libs=(token_host,),
+)
+
+try:
+    offline_config = json.loads(os.environ["ILC_OFFLINE_CONFIG_JSON"])
+except Exception as exc:
+    raise SystemExit(f"error: ILC_OFFLINE_CONFIG_JSON is not valid JSON: {exc}") from exc
+if not isinstance(offline_config, dict) or not isinstance(offline_config.get("setup_params"), dict):
+    raise SystemExit("error: ILC_OFFLINE_CONFIG_JSON requires an object-valued setup_params")
+if not isinstance(offline_config.get("value_bound"), int) or offline_config["value_bound"] <= 0:
+    raise SystemExit("error: ILC_OFFLINE_CONFIG_JSON requires a positive integer value_bound")
 PY
 
 if [[ -n "${ILC_WASM_PATH:-}" ]]; then

@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Mapping, TextIO
 
-SCHEMA_VERSION = "benchmark_result_v7"
+SCHEMA_VERSION = "benchmark_result_v8"
 
 CSV_COLUMNS = (
     "schema_version",
@@ -49,7 +49,37 @@ CSV_COLUMNS = (
     "primitive_operation_count_estimate",
     "interpreter_operation_count",
     "operation_count_scope",
+    "measurement_protocol",
+    "warmup_count",
+    "samples",
+    "environment_metadata",
 )
+
+
+@dataclass(frozen=True)
+class BenchmarkSample:
+    """One measured iteration; warmups are never included."""
+
+    compilation_time_s: float
+    encryption_time_s: float
+    execution_time_s: float
+    decryption_time_s: float
+    total_time_s: float
+    passed_validation: bool
+    max_absolute_error: float
+    encoding_fingerprint: str
+
+    def to_json_dict(self) -> dict[str, float | bool]:
+        return {
+            "compilation_time_s": self.compilation_time_s,
+            "encryption_time_s": self.encryption_time_s,
+            "execution_time_s": self.execution_time_s,
+            "decryption_time_s": self.decryption_time_s,
+            "total_time_s": self.total_time_s,
+            "passed_validation": self.passed_validation,
+            "max_absolute_error": self.max_absolute_error,
+            "encoding_fingerprint": self.encoding_fingerprint,
+        }
 
 
 @dataclass(frozen=True)
@@ -90,7 +120,13 @@ class BenchmarkResult:
     primitive_operation_count_estimate: Mapping[str, int] | None = None
     interpreter_operation_count: Mapping[str, int] | None = None
     provider_metadata: Mapping[str, object] | None = None
-    operation_count_scope: str = "logical circuit and provider-native interpreter counts reported separately"
+    operation_count_scope: str = "provider-declared operation-count scope"
+    measurement_protocol: str = (
+        "one untimed warmup followed by raw timed iterations in one fresh provider process"
+    )
+    warmup_count: int = 1
+    samples: tuple[BenchmarkSample, ...] = ()
+    environment_metadata: Mapping[str, object] | None = None
     schema_version: str = SCHEMA_VERSION
 
     def to_json_dict(self) -> dict[str, Any]:
@@ -141,6 +177,10 @@ class BenchmarkResult:
             ),
             "provider_metadata": dict(self.provider_metadata or {}),
             "operation_count_scope": self.operation_count_scope,
+            "measurement_protocol": self.measurement_protocol,
+            "warmup_count": self.warmup_count,
+            "samples": [sample.to_json_dict() for sample in self.samples],
+            "environment_metadata": dict(self.environment_metadata or {}),
         }
 
 
@@ -187,6 +227,10 @@ def _csv_row(result: BenchmarkResult) -> dict[str, str]:
     )
     data["interpreter_operation_count"] = json.dumps(
         data["interpreter_operation_count"], sort_keys=True
+    )
+    data["samples"] = json.dumps(data["samples"], sort_keys=True)
+    data["environment_metadata"] = json.dumps(
+        data["environment_metadata"], sort_keys=True
     )
     return {column: _csv_cell(data[column]) for column in CSV_COLUMNS}
 

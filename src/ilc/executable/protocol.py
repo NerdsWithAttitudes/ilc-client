@@ -89,7 +89,13 @@ class ExecutableEncryptionProvider(Protocol):
     def mul(self, lhs: EncryptedTensor, rhs: EncryptedTensor) -> EncryptedTensor:
         ...
 
-    def gemm(self, lhs: EncryptedTensor, rhs: EncryptedTensor) -> EncryptedTensor:
+    def gemm(
+        self,
+        lhs: EncryptedTensor,
+        rhs: EncryptedTensor,
+        *,
+        recursive: bool = True,
+    ) -> EncryptedTensor:
         ...
 
     def decrypt_tensor(self, tensor: EncryptedTensor) -> PlainTensor:

@@ -75,7 +75,7 @@ def _tensor(rows: list[list[float]]) -> PlainTensor:
     )
 
 
-def _add_chain() -> WorkloadInstance:
+def _add_chain_v2() -> WorkloadInstance:
     operation_count = 4
     inputs = tuple(_input(f"x{i}", (8,)) for i in range(operation_count + 1))
     ops = []
@@ -85,14 +85,14 @@ def _add_chain() -> WorkloadInstance:
         ops.append(_op(node_id, ProgramOp.ADD, (previous, f"x{idx + 1}"), (8,)))
         previous = node_id
     program = PlainProgram(
-        id="add_chain",
+        id="add_chain_v2",
         nodes=inputs + tuple(ops),
         input_ids=tuple(f"x{i}" for i in range(operation_count + 1)),
         output_ids=(previous,),
     )
     return WorkloadInstance(
-        "add_chain",
-        "add_chain",
+        "add_chain_v2",
+        "add_chain_v2",
         program,
         {f"x{i}": _vec(i) for i in range(operation_count + 1)},
         0,
@@ -164,7 +164,7 @@ def _mnist_linear(instance_id: str, batch_size: int) -> WorkloadInstance:
 def _registry() -> Mapping[str, WorkloadInstance]:
     return MappingProxyType(
         {
-            "add_chain": _add_chain(),
+            "add_chain_v2": _add_chain_v2(),
             "mul_chain": _mul_chain(),
             "gemm_chain_small": _gemm_chain_small(),
             "mnist_linear_v1_b1": _mnist_linear("mnist_linear_v1_b1", 1),

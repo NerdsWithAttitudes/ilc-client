@@ -14,6 +14,7 @@ class PublicProgramProfile(Protocol):
     program_id: str
     profile: ExecutableProfile
     profile_id: str
+    row_ids: tuple[str, ...]
     input_ids: tuple[str, ...]
     output_ids: tuple[str, ...]
     input_shapes: tuple[tuple[int, ...], ...]
@@ -33,6 +34,7 @@ class ExecutableLeakage:
     program_id: str
     profile_id: str
     profile_scope: str
+    row_ids: tuple[str, ...]
     input_ids: tuple[str, ...]
     output_ids: tuple[str, ...]
     input_shapes: tuple[tuple[int, ...], ...]
@@ -43,6 +45,19 @@ class ExecutableLeakage:
     operand_shapes: tuple[
         tuple[tuple[int, ...], tuple[int, ...]] | None, ...
     ]
+
+
+@dataclass(frozen=True)
+class IncidenceChallengeContract:
+    """Public interface frozen before either challenge program is compiled."""
+
+    program_id: str
+    profile_id: str
+    profile_scope: str
+    input_ids: tuple[str, ...]
+    output_ids: tuple[str, ...]
+    input_shapes: tuple[tuple[int, ...], ...]
+    output_shapes: tuple[tuple[int, ...], ...]
 
 
 class EvaluatorEvent(str, Enum):
@@ -166,6 +181,7 @@ def declared_leakage(program: PublicProgramProfile) -> ExecutableLeakage:
         program_id=program.program_id,
         profile_id=program.profile_id,
         profile_scope=program.profile.scope,
+        row_ids=tuple(program.row_ids),
         input_ids=tuple(program.input_ids),
         output_ids=tuple(program.output_ids),
         input_shapes=tuple(program.input_shapes),
@@ -177,19 +193,40 @@ def declared_leakage(program: PublicProgramProfile) -> ExecutableLeakage:
     )
 
 
+def incidence_challenge_contract(
+    program: PublicProgramProfile,
+) -> IncidenceChallengeContract:
+    """Return the challenge interface fixed independently of realized schedules."""
+
+    return IncidenceChallengeContract(
+        program_id=program.program_id,
+        profile_id=program.profile_id,
+        profile_scope=program.profile.scope,
+        input_ids=tuple(program.input_ids),
+        output_ids=tuple(program.output_ids),
+        input_shapes=tuple(program.input_shapes),
+        output_shapes=tuple(program.output_shapes),
+    )
+
+
 def validate_incidence_challenge(
     left: PublicProgramProfile,
     right: PublicProgramProfile,
     *,
     model: ExecutableAdversaryModel = ACTIVE_EVALUATOR_MODEL,
-) -> ExecutableLeakage:
-    """Validate the equal-leakage precondition of the challenge game."""
+) -> IncidenceChallengeContract:
+    """Validate the frozen public-interface precondition of the challenge game.
+
+    Realized schedules belong to the transcript leakage and need only be
+    distributionally equivalent under a fixed-family profile; they are not
+    required to be identical for the two challenge programs.
+    """
 
     model.validate()
-    left_leakage = declared_leakage(left)
-    right_leakage = declared_leakage(right)
-    if left_leakage != right_leakage:
-        raise ValueError("incidence challenge programs do not have equal declared leakage")
-    if left_leakage.profile_scope != PROFILE_SCOPE_FIXED_FAMILY:
+    left_contract = incidence_challenge_contract(left)
+    right_contract = incidence_challenge_contract(right)
+    if left_contract != right_contract:
+        raise ValueError("incidence challenge programs do not have the same frozen contract")
+    if left_contract.profile_scope != PROFILE_SCOPE_FIXED_FAMILY:
         raise ValueError("incidence challenge requires a fixed-family execution profile")
-    return left_leakage
+    return left_contract

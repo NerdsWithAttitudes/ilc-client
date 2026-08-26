@@ -23,13 +23,21 @@ class EncryptedGraphAlgebra(Protocol[TensorT]):
         selections: Sequence[
             tuple[Sequence[int], Sequence[TensorT], tuple[int, ...]]
         ],
+        *,
+        retain_layouts: bool = True,
     ) -> tuple[TensorT, ...]: ...
 
     def add(self, lhs: TensorT, rhs: TensorT) -> TensorT: ...
 
     def mul(self, lhs: TensorT, rhs: TensorT) -> TensorT: ...
 
-    def gemm(self, lhs: TensorT, rhs: TensorT) -> TensorT: ...
+    def gemm(
+        self,
+        lhs: TensorT,
+        rhs: TensorT,
+        *,
+        recursive: bool = True,
+    ) -> TensorT: ...
 
 
 class IncidenceMetadata(Protocol):
@@ -204,7 +212,11 @@ def execute_encrypted_incidence(
             elif operation == ProgramOp.MUL:
                 result = algebra.mul(operands[0], operands[1])
             elif operation == ProgramOp.GEMM:
-                result = algebra.gemm(operands[0], operands[1])
+                result = algebra.gemm(
+                    operands[0],
+                    operands[1],
+                    recursive=requires_recursive_output(program, row),
+                )
             else:
                 raise ValueError(f"unsupported public program opcode {operation!r}")
             if result.shape != program.node_shapes[row]:
@@ -221,7 +233,11 @@ def execute_encrypted_incidence(
                 [_require_value(values[row]) for row in rows],
                 output_shape,
         ))
-    selected_outputs = algebra.select_batch(program.output_selector, output_selections)
+    selected_outputs = algebra.select_batch(
+        program.output_selector,
+        output_selections,
+        retain_layouts=False,
+    )
     return dict(zip(program.output_ids, selected_outputs))
 
 
@@ -249,3 +265,22 @@ def _prior_rows(
         for index in range(row)
         if program.node_levels[index] < level and program.node_shapes[index] == shape
     ]
+
+
+def requires_recursive_output(program: IncidenceMetadata, row: int) -> bool:
+    """Conservatively retain provider layouts only while a row can be consumed.
+
+    Incidence is encrypted, so liveness may depend only on the public schedule
+    and shape signatures. A later row can select any earlier row with a matching
+    shape; the predicate deliberately does not inspect encrypted edges.
+    """
+
+    shape = program.node_shapes[row]
+    level = program.node_levels[row]
+    for later in range(row + 1, len(program.node_shapes)):
+        if program.node_levels[later] <= level:
+            continue
+        operands = program.operand_shapes[later]
+        if operands is not None and shape in operands:
+            return True
+    return False

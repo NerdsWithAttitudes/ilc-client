@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import importlib.metadata
 import json
 import hashlib
 import os
+import platform
 import random
 import statistics
 import sys
@@ -17,8 +19,8 @@ from typing import Mapping, Sequence
 
 from ..library import ILCMode
 from .encoding import ExecutableProfile, ProgramEncoding, compile_nonce_graph
-from .errors import BenchmarkConfigurationError, MissingDependencyError
-from .metrics import BenchmarkResult, SCHEMA_VERSION, write_csv, write_json, write_stdout
+from .errors import BenchmarkConfigurationError
+from .metrics import BenchmarkResult, BenchmarkSample, write_csv, write_json, write_stdout
 from .program import ProgramOp
 from .protocol import ExecutableEncryptionProvider
 from .providers.plaintext import PlaintextProvider
@@ -37,13 +39,19 @@ _COMPARISON_SCOPE = (
     "client-local encrypted-program execution only; excludes provider setup, "
     "compilation, trusted encryption/decryption, and protocol transport"
 )
+_THREAD_ENVIRONMENT_KEYS = (
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+)
 
 
 @dataclass(frozen=True)
 class ILCBenchmarkSettings:
     """Deployment-supplied settings for experimental offline execution."""
 
-    scale_bits: int
     setup_params: Mapping[str, object]
     value_bound: int
 
@@ -78,6 +86,12 @@ class BenchmarkConfig:
             raise BenchmarkConfigurationError(f"invalid output_format {self.output_format!r}")
         if self.output_path is not None and not Path(self.output_path).expanduser().parent.is_dir():
             raise BenchmarkConfigurationError("output_path parent directory does not exist")
+        if any(value in {"ilc", "ckks"} for value in provider_ids) and (
+            len(workload_ids) != 1 or len(provider_ids) != 1
+        ):
+            raise BenchmarkConfigurationError(
+                "encrypted benchmark receipts require one provider and one workload per process"
+            )
 
 
 def run_benchmark(
@@ -120,6 +134,26 @@ def run_benchmark(
             execution_times = [timing.execution_time_s for timing in timings]
             decryption_times = [timing.decryption_time_s for timing in timings]
             compilation_times = [compiled.elapsed_s for compiled in compiled_runs]
+            samples = tuple(
+                BenchmarkSample(
+                    compilation_time_s=compiled.elapsed_s,
+                    encryption_time_s=timing.encryption_time_s,
+                    execution_time_s=timing.execution_time_s,
+                    decryption_time_s=timing.decryption_time_s,
+                    total_time_s=(
+                        compiled.elapsed_s
+                        + timing.encryption_time_s
+                        + timing.execution_time_s
+                        + timing.decryption_time_s
+                    ),
+                    passed_validation=comparison.passed,
+                    max_absolute_error=comparison.max_absolute_error,
+                    encoding_fingerprint=compiled.encoding_fingerprint,
+                )
+                for compiled, timing, comparison in zip(
+                    compiled_runs, timings, comparisons, strict=True
+                )
+            )
             encryption_mean = statistics.fmean(encryption_times)
             execution_mean = statistics.fmean(execution_times)
             decryption_mean = statistics.fmean(decryption_times)
@@ -163,6 +197,14 @@ def run_benchmark(
                         compiled_runs[-1].encoding
                     ),
                     provider_metadata=provider.benchmark_metadata,
+                    operation_count_scope=str(
+                        provider.benchmark_metadata.get(
+                            "operation_count_scope",
+                            "logical circuit and provider-declared interpreter counts",
+                        )
+                    ),
+                    samples=samples,
+                    environment_metadata=_benchmark_environment_metadata(),
                 )
             )
     return results
@@ -181,6 +223,7 @@ class _RunTiming:
 class _CompiledRun:
     encoding: ProgramEncoding
     elapsed_s: float
+    encoding_fingerprint: str
 
 
 def _run_once(
@@ -228,10 +271,40 @@ def _compile_for_benchmark(workload: WorkloadInstance, repeat_index: int) -> _Co
     profile = ExecutableProfile.derive_for_program(workload.program)
     encoding = compile_nonce_graph(
         workload.program,
-        rng=random.Random(int.from_bytes(seed)),
+        rng=random.Random(int.from_bytes(seed, "big")),
         profile=profile,
     )
-    return _CompiledRun(encoding=encoding, elapsed_s=time.perf_counter() - start)
+    return _CompiledRun(
+        encoding=encoding,
+        elapsed_s=time.perf_counter() - start,
+        encoding_fingerprint=_encoding_measurement_fingerprint(encoding),
+    )
+
+
+def _encoding_measurement_fingerprint(encoding: ProgramEncoding) -> str:
+    """Commit a receipt to the exact correlated benchmark encoding."""
+
+    payload = {
+        "profile_id": encoding.profile_id,
+        "row_ids": list(encoding.row_ids),
+        "input_ids": list(encoding.input_ids),
+        "output_ids": list(encoding.output_ids),
+        "node_shapes": [list(shape) for shape in encoding.node_shapes],
+        "node_levels": list(encoding.node_levels),
+        "operations": [operation.value for operation in encoding.operations],
+        "tensors": {
+            name: {"shape": list(tensor.shape), "values": list(tensor.values)}
+            for name, tensor in sorted(encoding.tensors.items())
+        },
+        "nonce_inputs": [
+            {"shape": list(tensor.shape), "values": list(tensor.values)}
+            for tensor in encoding.nonce_inputs
+        ],
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode(
+        "utf-8"
+    )
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def _primitive_counts(workload: WorkloadInstance) -> dict[str, int]:
@@ -259,7 +332,63 @@ def _std(values: list[float]) -> float | None:
     return None if len(values) == 1 else float(statistics.stdev(values))
 
 
-def _load_ilc_benchmark_settings(scale_bits: int) -> ILCBenchmarkSettings:
+def _benchmark_environment_metadata() -> dict[str, object]:
+    """Capture public reproduction metadata without serializing credentials."""
+
+    affinity: list[int] | None = None
+    if hasattr(os, "sched_getaffinity"):
+        affinity = sorted(os.sched_getaffinity(0))
+    memory_bytes: int | None = None
+    if hasattr(os, "sysconf"):
+        try:
+            memory_bytes = int(os.sysconf("SC_PHYS_PAGES")) * int(
+                os.sysconf("SC_PAGE_SIZE")
+            )
+        except (OSError, TypeError, ValueError):
+            memory_bytes = None
+    cpu_model = platform.processor().strip()
+    cpuinfo = Path("/proc/cpuinfo")
+    if not cpu_model and cpuinfo.is_file():
+        for line in cpuinfo.read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.lower().startswith("model name") and ":" in line:
+                cpu_model = line.split(":", 1)[1].strip()
+                break
+
+    package_versions: dict[str, str] = {}
+    for distribution in ("ilc", "tinychain", "openfhe"):
+        try:
+            package_versions[distribution] = importlib.metadata.version(distribution)
+        except importlib.metadata.PackageNotFoundError:
+            package_versions[distribution] = "not-installed"
+    server_cpu = os.environ.get("ILC_BENCHMARK_SERVER_CPU")
+    return {
+        "benchmark_commit_sha": os.environ.get(
+            "ILC_BENCHMARK_COMMIT_SHA", "unrecorded"
+        ),
+        "measurement_block": os.environ.get("ILC_BENCHMARK_BLOCK", "unrecorded"),
+        "provider_order_index": os.environ.get(
+            "ILC_BENCHMARK_PROVIDER_ORDER", "unrecorded"
+        ),
+        "python_version": platform.python_version(),
+        "python_implementation": platform.python_implementation(),
+        "platform": platform.platform(),
+        "machine": platform.machine(),
+        "cpu_model": cpu_model or "unknown",
+        "logical_cpu_count": os.cpu_count(),
+        "cpu_affinity": affinity,
+        "ilc_server_cpu_affinity": int(server_cpu) if server_cpu else None,
+        "physical_memory_bytes": memory_bytes,
+        "thread_limits": {
+            key: os.environ.get(key, "unset") for key in _THREAD_ENVIRONMENT_KEYS
+        },
+        "package_versions": package_versions,
+        "client_wasm_sha256": os.environ.get(
+            "ILC_CLIENT_WASM_SHA256", "unrecorded"
+        ),
+    }
+
+
+def _load_ilc_benchmark_settings() -> ILCBenchmarkSettings:
     raw = os.environ.get(_ENV_ILC_OFFLINE_CONFIG)
     if not raw:
         raise BenchmarkConfigurationError(
@@ -278,7 +407,6 @@ def _load_ilc_benchmark_settings(scale_bits: int) -> ILCBenchmarkSettings:
             f"invalid {_ENV_ILC_OFFLINE_CONFIG}"
         )
     return ILCBenchmarkSettings(
-        scale_bits=scale_bits,
         setup_params=setup_params,
         value_bound=value_bound,
     )
@@ -324,7 +452,7 @@ def _provider_factories(
                     "--provider ilc requires --allow-experimental-ilc; "
                     "the experimental offline mode has no IND-CPA claim"
                 )
-            settings = _load_ilc_benchmark_settings(ilc_scale_bits)
+            settings = _load_ilc_benchmark_settings()
             providers[provider_id] = ILCProvider.from_environment(
                 ILCConfig(
                     scale_bits=ilc_scale_bits,
@@ -382,20 +510,71 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run executable-encryption benchmark workloads")
     parser.add_argument("--workload", action="append", required=True, dest="workloads")
     parser.add_argument("--provider", action="append", required=True, dest="providers")
-    parser.add_argument("--repeat", type=int, default=1)
+    parser.add_argument("--repeat", type=int, default=None)
     parser.add_argument("--output-format", choices=sorted(_OUTPUT_FORMATS), default="json")
     parser.add_argument("--output-path", default=None)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--allow-experimental-ilc", action="store_true")
+    parser.add_argument(
+        "--matched",
+        action="store_true",
+        help="run the process-isolated matched ILC/CKKS measurement protocol",
+    )
+    parser.add_argument("--process-blocks", type=int, default=1)
+    parser.add_argument("--matched-order-seed", type=int, default=20260826)
+    parser.add_argument("--bootstrap-resamples", type=int, default=10_000)
+    parser.add_argument("--matched-wall-clock-seconds", type=int, default=3_300)
+    parser.add_argument(
+        "--acknowledge-adapter-scope",
+        action="store_true",
+        help="acknowledge that matched ratios describe these adapters, not HE generally",
+    )
     # Eighteen fraction bits keep the executable benchmark within the provider's
     # tolerance while remaining inside the deployment's validated settings.
     parser.add_argument("--ilc-scale-bits", type=int, default=18)
     args = parser.parse_args(argv)
 
+    workload_ids = tuple(_split_csv(args.workloads))
+    provider_ids = tuple(_split_csv(args.providers))
+    if args.matched:
+        from .matched import MatchedBenchmarkPlan, matched_dry_run, run_matched_protocol
+
+        if set(provider_ids) != {"ilc", "ckks"} or len(provider_ids) != 2:
+            parser.error("--matched requires exactly --provider ilc --provider ckks")
+        if not args.acknowledge_adapter_scope:
+            parser.error("--matched requires --acknowledge-adapter-scope")
+        if args.output_format != "json":
+            parser.error("--matched supports only JSON output")
+        if not args.output_path and not args.dry_run:
+            parser.error("--matched requires --output-path naming a new output directory")
+        unknown = [value for value in workload_ids if value not in WORKLOAD_REGISTRY]
+        if unknown:
+            parser.error(f"unknown workloads: {unknown!r}")
+        try:
+            plan = MatchedBenchmarkPlan(
+                workloads=workload_ids,
+                process_blocks=args.process_blocks,
+                iterations_per_process=(1 if args.repeat is None else args.repeat),
+                order_seed=args.matched_order_seed,
+                bootstrap_resamples=args.bootstrap_resamples,
+                wall_clock_budget_s=args.matched_wall_clock_seconds,
+            )
+            if args.dry_run:
+                sys.stdout.write(
+                    json.dumps(matched_dry_run(plan), indent=2, sort_keys=True) + "\n"
+                )
+                return 0
+            summary_path = run_matched_protocol(plan, args.output_path)
+        except BenchmarkConfigurationError as exc:
+            sys.stderr.write(f"matched benchmark configuration error: {exc}\n")
+            return 2
+        sys.stdout.write(f"matched benchmark complete: {summary_path}\n")
+        return 0
+
     config = BenchmarkConfig(
-        workload_instance_ids=tuple(_split_csv(args.workloads)),
-        provider_ids=tuple(_split_csv(args.providers)),
-        repeat=args.repeat,
+        workload_instance_ids=workload_ids,
+        provider_ids=provider_ids,
+        repeat=1 if args.repeat is None else args.repeat,
         output_format=args.output_format,
         output_path=args.output_path,
     )
@@ -413,9 +592,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             allow_experimental_ilc=args.allow_experimental_ilc,
             ilc_scale_bits=args.ilc_scale_bits,
         )
-    except MissingDependencyError as exc:
-        _write_skip(config, str(exc))
-        return 0
     except BenchmarkConfigurationError as exc:
         sys.stderr.write(f"benchmark configuration error: {exc}\n")
         return 2
@@ -439,32 +615,6 @@ def _write_output(text: str, output_path: str | None) -> None:
         Path(output_path).write_text(text, encoding="utf-8")
     else:
         sys.stdout.write(text)
-
-
-def _write_skip(config: BenchmarkConfig, reason: str) -> None:
-    destination = Path(config.output_path) if config.output_path else sys.stdout
-    if config.output_format == "json":
-        _write_output(
-            json.dumps(
-                {
-                    "schema_version": SCHEMA_VERSION,
-                    "results": [],
-                    "skipped": True,
-                    "reason": reason,
-                },
-                indent=2,
-                sort_keys=True,
-            )
-            + "\n",
-            config.output_path,
-        )
-    elif config.output_format == "csv":
-        _write_output(f"# skipped: {reason}\n", config.output_path)
-    else:
-        if hasattr(destination, "write"):
-            destination.write(f"skipped: {reason}\n")
-        else:
-            destination.write_text(f"skipped: {reason}\n", encoding="utf-8")
 
 
 if __name__ == "__main__":

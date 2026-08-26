@@ -17,7 +17,7 @@ package test suite with `pytest`.
 ```bash
 ./.venv/bin/python -m pytest -q
 ./.venv/bin/python examples/abc.py --dry-run --json
-./.venv/bin/python -m ilc.executable.benchmark --workload add_chain --provider plaintext --repeat 3 --output-format json
+./.venv/bin/python -m ilc.executable.benchmark --workload add_chain_v2 --provider plaintext --repeat 3 --output-format json
 ```
 
 ## Local integration check
@@ -50,6 +50,11 @@ Workflow: `.github/workflows/ci.yml`
 - Scheduled config drift check: `.github/workflows/preflight.yml`.
 
 `Live ABC Smoke` validates the public client against the deployed/live backend.
+Because it receives signing material, it runs only from the trusted `main` ref
+and never from a pull-request workflow. Pull requests run contract and CKKS
+validation without repository secrets. Store signing material in the protected
+`live-smoke` GitHub Environment and require administrator approval for that
+environment.
 It is expected to fail until that backend has been updated to the route
 contract expected by this client branch and trusts the configured Falcon-512
 CI public key. Keep `ILC_ENABLE_LIVE_SMOKE=0` for this PR unless the live
@@ -66,20 +71,21 @@ Required repository configuration for `Live ABC Smoke`:
 - Secrets:
   - `TC_FALCON512_SECRET_KEY_B64`
   - `TC_PUBLIC_KEY_B64`
+  - `ILC_OFFLINE_CONFIG_JSON` (validated deployment-owned offline setup)
   - one of:
     - `ILC_CLIENT_WASM_B64` (base64-encoded wasm), or
     - `ILC_CLIENT_WASM_URL` (download URL for wasm)
 
-Configure the token-minting secrets and variables from a local Falcon keypair:
+Repository administrators must provision these values through the
+organization-approved secrets-management process. This repository deliberately
+contains no command that writes GitHub repository secrets or variables.
 
-```bash
-./scripts/configure_github_live_smoke.sh
-```
-
-Do not store `TC_BEARER_TOKEN` or `TC_INSTALL_BEARER_TOKEN` as GitHub secrets.
-The workflows mint those short-lived tokens inside each job from
-`TC_FALCON512_SECRET_KEY_B64`, which avoids scheduled/live-smoke failures from
-expired static bearer tokens.
+Do not store runtime, install, or evaluator bearer tokens as GitHub secrets.
+The workflows mint all three short-lived tokens inside each approved job from
+`TC_FALCON512_SECRET_KEY_B64`. The evaluator token has only the local client
+library claim and no hosted server claim. Preflight checks decoded claim shape
+and scope for configuration drift; the authenticated service performs
+cryptographic signature verification.
 
 Local equivalent before push:
 
@@ -113,14 +119,13 @@ service:
 ```bash
 ./.venv/bin/python -m pytest -q
 ./.venv/bin/python -m ilc.executable.benchmark \
-  --workload add_chain \
+  --workload add_chain_v2 \
   --provider plaintext \
   --repeat 3 \
   --output-format json
 ```
 
-CKKS checks require optional OpenFHE Python and are skipped or fail with a
-public missing-dependency error when OpenFHE is unavailable:
+CKKS checks require OpenFHE Python 1.5.x and fail closed when it is unavailable:
 
 ```bash
 ./.venv/bin/python -m pytest -q -m "ckks"
@@ -139,16 +144,36 @@ live service, credentials, and opaque provider configuration as the ABC smoke:
 
 ```bash
 ILC_OFFLINE_CONFIG_JSON='<deployment-provided JSON>' \
+TC_EVALUATOR_BEARER_TOKEN='<local-evaluator-only token>' \
 ./.venv/bin/python -m ilc.executable.benchmark \
-  --workload add_chain \
+  --workload add_chain_v2 \
   --provider ilc \
   --allow-experimental-ilc \
   --repeat 1 \
   --output-format json
 ```
 
-Use `repeat=1` only as a smoke check. Store reportable output under the ignored
-`benchmark-results/` directory or another external results archive.
+Use `repeat=1` only as a smoke check.
+
+Before collecting reportable numbers, inspect the process-isolated matched
+plan without running either provider:
+
+```bash
+./.venv/bin/python -m ilc.executable.benchmark \
+  --matched --dry-run --acknowledge-adapter-scope \
+  --provider ilc --provider ckks \
+  --workload add_chain_v2 \
+  --workload mul_chain \
+  --workload gemm_chain_small \
+  --workload mnist_linear_v1_b1 \
+  --workload mnist_linear_v1_b16
+```
+
+The reportable invocation and statistical admission rule are normative in
+`BENCHMARK_RESULTS.md`. It must run from a clean committed worktree (including
+no untracked non-ignored files) on an idle host. The runner verifies the local
+evaluator artifact against its configured integrity digest. Ordinary smoke
+output must not be promoted into the results table.
 
 ## Scope reminder
 

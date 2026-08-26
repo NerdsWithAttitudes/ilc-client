@@ -57,7 +57,7 @@ class ILCConfig:
     metric: tuple[int, ...] = (1,)
     setup_params: dict[str, Any] = field(default_factory=dict, repr=False)
     payload_dims: int | None = None
-    nonce_dims: int = 1
+    redundancy_dims: int = 1
     value_bound: int = (1 << 62) - 1
     metric_encryption: str = "aes256"
     allow_experimental: bool = False
@@ -291,13 +291,16 @@ class ILCProvider:
         return {
             "mode": self._config.mode,
             "metric_encryption": self._config.metric_encryption,
-            "scale_bits": self._config.scale_bits,
             "encryption_boundary": "trusted-server route",
-            "payload_slots": self._payload_dims,
-            "nonce_dims": self._config.nonce_dims,
+            "layout_capacity": self._payload_dims,
+            "deployment_profile_disclosed": False,
             "security_status": self._security_status(),
+            "operation_count_scope": (
+                "public adapter and interpreter request counts; backend-native "
+                "arithmetic and deployment tuning are excluded"
+            ),
             "execution_strategy": (
-                "encrypted-incidence-nonce-graph"
+                "offline-evaluator-adapter"
                 if self._config.mode is ILCMode.OFFLINE
                 else "not-applicable"
             ),
@@ -323,10 +326,19 @@ class ILCProvider:
             **direct_traversal_counts(encoding),
             "nonce_input_ciphertexts": len(encoding.nonce_inputs),
             "trusted_server_encryption_requests": encrypted_tensor_count,
+            "prepared_payload_ciphertexts": len(encoding.input_shapes),
+            "prepared_layout_ciphertexts": 0,
+            "terminal_payload_ciphertexts": len(encoding.output_shapes),
         }
 
     def evaluator_view(self) -> ILCEvaluator:
         self._ensure_public_context()
+        if self._config.mode is ILCMode.OFFLINE and not (
+            isinstance(self._evaluator_token, str) and self._evaluator_token.strip()
+        ):
+            raise ProviderConfigurationError(
+                "offline evaluator creation requires a non-empty evaluator credential"
+            )
         engine = object.__new__(ILCProvider)
         engine._config = self._config
         engine._server = None
@@ -356,6 +368,10 @@ class ILCProvider:
         self._ensure_public_context()
         scaled = [int(round(value * (1 << self._config.scale_bits))) for value in tensor.values]
         if self._config.mode is ILCMode.OFFLINE:
+            if any(abs(value) > self._config.value_bound for value in scaled):
+                raise ProviderConfigurationError(
+                    "scaled tensor exceeds the declared offline value bound"
+                )
             payload = self._execute(
                 self._server.encrypt(
                     context=self._secret_context_or_raise(),
@@ -473,6 +489,8 @@ class ILCProvider:
         selections: Sequence[
             tuple[Sequence[int], Sequence[ILCEncryptedTensor], tuple[int, ...]]
         ],
+        *,
+        retain_layouts: bool = True,
     ) -> tuple[ILCEncryptedTensor, ...]:
         selector = self._validate_tensor(selector, "encrypted adjacency weight")
         if selector.kind != "exact":
@@ -501,6 +519,8 @@ class ILCProvider:
                 selections=encoded,
             )
         )
+        if isinstance(raw, dict) and isinstance(raw.get("error"), str):
+            raise ProviderConfigurationError(f"ILC selection failed: {raw['error']}")
         payload = _response_payload(raw) if isinstance(raw, dict) else {}
         outputs = payload.get("eval_ciphertexts")
         if not isinstance(outputs, list) or len(outputs) != len(selections):
@@ -546,7 +566,6 @@ class ILCProvider:
                     context=self._public_context_or_raise(),
                     lhs=_ciphertext_dict(lhs._payload),
                     rhs=_ciphertext_dict(rhs._payload),
-                    scale_bits=self._config.scale_bits,
                 )
             )
         else:
@@ -569,7 +588,6 @@ class ILCProvider:
                     context=self._public_context_or_raise(),
                     lhs=_ciphertext_dict(lhs._payload),
                     rhs=_ciphertext_dict(rhs._payload),
-                    scale_bits=self._config.scale_bits,
                 )
             )
             return ILCEncryptedTensor(self._session.session_id, lhs.shape, payload)
@@ -578,7 +596,13 @@ class ILCProvider:
             "through this direct tensor interface"
         )
 
-    def gemm(self, lhs: ILCEncryptedTensor, rhs: ILCEncryptedTensor) -> ILCEncryptedTensor:
+    def gemm(
+        self,
+        lhs: ILCEncryptedTensor,
+        rhs: ILCEncryptedTensor,
+        *,
+        recursive: bool = True,
+    ) -> ILCEncryptedTensor:
         lhs, rhs = self._validate_pair(lhs, rhs, "gemm", same_shape=False)
         if lhs.kind != "approx" or rhs.kind != "approx":
             raise ProviderConfigurationError("gemm requires approximate data ciphertexts")
@@ -593,7 +617,6 @@ class ILCProvider:
                     context=self._public_context_or_raise(),
                     lhs=_ciphertext_dict(lhs._payload),
                     rhs=_ciphertext_dict(rhs._payload),
-                    scale_bits=self._config.scale_bits,
                 )
             )
             return ILCEncryptedTensor(
@@ -626,7 +649,7 @@ class ILCProvider:
         if self._public_context is not None:
             return
         if self._config.mode is ILCMode.OFFLINE:
-            dimension = self._payload_dims + self._config.nonce_dims
+            dimension = self._payload_dims + self._config.redundancy_dims
             metric = list(self._config.metric)
             if not metric:
                 raise ProviderConfigurationError("metric must not be empty")
@@ -636,8 +659,8 @@ class ILCProvider:
                     params=self._config.setup_params,
                     secret_metric=metric,
                     payload_dims=self._payload_dims,
-                    nonce_dims=self._config.nonce_dims,
-                    nonce_bound=self._config.value_bound,
+                    redundancy_dims=self._config.redundancy_dims,
+                    magnitude_bound=self._config.value_bound,
                     metric_encryption=self._config.metric_encryption,
                     allow_experimental=True,
                 )
@@ -649,7 +672,7 @@ class ILCProvider:
                 self._server.setup(
                     params=self._config.setup_params,
                     payload_dims=self._payload_dims,
-                    nonce_dims=self._config.nonce_dims,
+                    redundancy_dims=self._config.redundancy_dims,
                     metric_encryption=self._config.metric_encryption,
                     allow_experimental=self._config.allow_experimental,
                 )

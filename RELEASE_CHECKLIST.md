@@ -48,11 +48,11 @@ Repository secrets:
   - `ILC_CLIENT_WASM_URL=<immutable versioned URL>`
   - `ILC_CLIENT_WASM_B64=<base64 wasm>`
 
-Recommended one-time setup from `ilc-client-public`:
-
-```bash
-./scripts/configure_github_live_smoke.sh
-```
+Provision repository variables and secrets through the
+organization-approved administrator process. The public client repository does
+not contain or prescribe a command that mutates GitHub repository settings.
+Place signing material in the protected `live-smoke` GitHub Environment and
+require administrator approval before its jobs can access secrets.
 
 Do not store static `TC_BEARER_TOKEN` or `TC_INSTALL_BEARER_TOKEN` secrets.
 The workflows mint fresh short-lived tokens at job runtime.

@@ -1,109 +1,217 @@
-# Executable-Encryption Benchmark Results
+# Executable-Encryption Benchmark Protocol
 
-Status: measured 2026-08-10
+Status: one bounded matched measurement was collected on 2026-08-26. It is a
+validated descriptive observation, not an inferential performance claim.
 
-## Comparison Contract
+## Claim boundary
 
-The comparison uses `benchmark_result_v7` and reports
-`comparison_time_s`: client-local execution of an already-encrypted program.
-It excludes provider setup, compilation, trusted encryption/decryption, and
-protocol transport. This prevents ILC's trusted-server serialization from
-being charged to cryptographic execution while retaining those costs in the
-separate lifecycle fields of the raw receipt.
+This benchmark measures the current ILC and OpenFHE CKKS encrypted-incidence
+interpreter adapters, not primitive ILC and CKKS addition or multiplication
+kernels. It does not establish a general HE performance advantage or a
+security-equivalent cryptosystem comparison. Earlier numbers used unmatched
+provider sizing and are not part of the current evidence set.
 
-Both providers must execute the same deterministic nonce-augmented graph and
-workload inputs. Reportable results use one warm-up followed by three measured
-repetitions. Each provider uses its native encrypted representation, and no
-application-level thread cap is applied.
+Publish a result only when both provider receipts validate and use the same
+workload, useful outputs, leakage contract, fidelity target, batch, hardware,
+and amortization rule. Each provider/workload receipt must run in a fresh
+process with a fresh workload-specific profile and minimum workload-specific
+layout capacity. The ILC private carrier profile remains deployment supplied;
+only its public payload layout is minimized per workload. Exact carrier
+parameters and tuning values are outside this public report. The adapter
+rejects inputs outside the deployment-declared admission range before
+measurement.
 
-Receipts include `execution_profile_id`, the full canonical profile commitment,
-and `execution_profile_scope`. The bundled performance workloads use
-`program-derived` profiles, so these receipts do not evidence operation-histogram
-privacy. A cross-program incidence-privacy experiment must instead predeclare a
-`fixed-family` profile independently of the challenge program.
+## Required receipt fields
 
-## Results
+`benchmark_result_v8` records provider setup, compilation, encryption,
+encrypted-incidence execution, decryption, total time, validation error,
+interpreter operation counts, logical and augmented node counts, ciphertext
+counts exposed by the provider, layout/packing metadata, provider configuration,
+every individual timed iteration, the untimed warmup count, CPU affinity,
+thread limits, machine and runtime information, exact package versions, the
+public benchmark profile, and per-iteration commitments to the exact correlated program
+encoding executed by both providers.
 
-Measured on an AMD Ryzen 7 7840HS (8 cores/16 threads), 32 GiB RAM, Linux
-7.0.0, and Python 3.12.3. CKKS used OpenFHE Python 1.5.x. Workloads ran
-sequentially with no application-level thread cap. Each value is the mean of
-three measured repetitions after one warm-up.
+`matched_benchmark_v1` is the reportable orchestration protocol. The bounded
+profile runs one fresh process and one fresh workload-minimal provider context
+per provider/workload pair. Every child also receives an isolated persisted-data
+directory, preventing profile hydration from a preceding workload. Each process performs one untimed warmup followed
+by one retained iteration. Provider order alternates deterministically across
+the workload sequence; both provider children and the local ILC server are
+pinned to the same CPU and inherit single-thread limits. No timing outliers are
+removed, and any skip,
+validation failure, missing sample, capacity mismatch, profile mismatch,
+environment drift, or dirty tracked worktree fails the run.
 
-The comparison column measures client-local execution of an already-encrypted
-program. Lower is better.
+The runner enforces a predeclared 3,300-second wall-clock budget for all timed
+provider children. This profile is intentionally a validated single-shot
+measurement designed to finish within one hour on the reference host. It
+prioritizes a reproducible equal-interface measurement over repeated-sample
+inference.
 
-| Workload | ILC execution (s) | CKKS execution (s) | ILC/CKKS speedup |
-| --- | ---: | ---: | ---: |
-| `add_chain` | 0.980 +/- 0.013 | 110.610 +/- 12.505 | 112.9x |
-| `mul_chain` | 0.147 +/- 0.005 | 22.970 +/- 0.535 | 155.8x |
-| `gemm_chain_small` | 0.147 +/- 0.006 | 34.068 +/- 0.204 | 231.9x |
-| `mnist_linear_v1_b1` | 0.366 +/- 0.004 | 9.963 +/- 0.061 | 27.2x |
-| `mnist_linear_v1_b16` | 0.781 +/- 0.002 | 30.526 +/- 0.711 | 39.1x |
+Process means are the independent statistical samples. The summary reports
+the observed process time and paired CKKS/ILC ratio. Standard deviation,
+coefficient of variation, and bootstrap intervals are `null` rather than
+manufactured from one sample.
+Setup is reported separately, as a cold `setup + lifecycle` value, and amortized
+over the predeclared one-iteration horizon; it is never silently omitted from
+lifecycle accounting. The summary emits observed CKKS/ILC ratios for setup,
+compilation, encryption, execution, decryption, total lifecycle, cold lifecycle,
+and amortized lifecycle so that no single favorable timing phase stands in for
+the complete result.
+One process block does not authorize a statistically resolved advantage. The
+summary reports the observed paired direction, but sets both
+resolved-advantage flags to false. A later high-powered run requires
+at least five process blocks and may use the same protocol with a separately
+approved runtime budget.
 
-All completed runs passed output validation. Maximum absolute error was
-`4.28e-6` for ILC and `2.23e-11` for CKKS.
+## Bounded matched observation — 2026-08-26
 
-Lifecycle phases remain separate because ILC encryption uses the trusted
-service while CKKS encryption is in-process:
+The complete protocol finished in 12 minutes 57 seconds. All ten child receipts
+and every output validation passed. Times below are seconds; ratios are the
+observed `CKKS / ILC` values from the single paired process block.
 
-| Workload | Provider | Setup (s) | Encrypt (s) | Execute (s) | Decrypt (s) |
-| --- | --- | ---: | ---: | ---: | ---: |
-| `add_chain` | ILC | 0.165 | 0.387 | 0.980 | 0.013 |
-| `add_chain` | CKKS | 0.498 | 0.233 | 110.610 | 0.008 |
-| `mul_chain` | ILC | 0.162 | 0.065 | 0.147 | 0.006 |
-| `mul_chain` | CKKS | 0.353 | 0.171 | 22.970 | 0.008 |
-| `gemm_chain_small` | ILC | 0.150 | 0.065 | 0.147 | 0.006 |
-| `gemm_chain_small` | CKKS | 0.436 | 0.509 | 34.068 | 0.006 |
-| `mnist_linear_v1_b1` | ILC | 0.154 | 0.809 | 0.366 | 0.017 |
-| `mnist_linear_v1_b1` | CKKS | 0.404 | 0.270 | 9.963 | 0.007 |
-| `mnist_linear_v1_b16` | ILC | 0.143 | 2.038 | 0.781 | 0.030 |
-| `mnist_linear_v1_b16` | CKKS | 0.447 | 0.962 | 30.526 | 0.006 |
+| Workload | ILC execution | CKKS execution | Execution ratio | ILC cold lifecycle | CKKS cold lifecycle | Cold ratio | ILC max error | CKKS max error |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `add_chain_v2` | 0.890 | 138.829 | 155.93 | 1.782 | 140.831 | 79.01 | 1.53e-6 | 1.58e-11 |
+| `mul_chain` | 0.134 | 38.193 | 285.57 | 0.742 | 39.793 | 53.65 | 1.62e-6 | 1.54e-12 |
+| `gemm_chain_small` | 0.133 | 61.120 | 461.05 | 0.747 | 63.480 | 85.03 | 1.44e-6 | 1.76e-12 |
+| `mnist_linear_v1_b1` | 0.383 | 42.625 | 111.23 | 1.724 | 47.804 | 27.73 | 0 | 1.42e-11 |
+| `mnist_linear_v1_b16` | 0.634 | 77.344 | 122.03 | 3.219 | 83.796 | 26.03 | 0 | 2.85e-11 |
 
-`add_chain` contains four additions over five vector inputs. Its augmented
-graph has 14 nodes and a `14 x 28` adjacency tensor. This bounded workload
-retains chained execution while keeping the standard comparison reproducible
-across providers.
+Measurement identity:
 
-The current implementation uses load-bearing encrypted adjacency, encrypted
-branch incidence, and encrypted input/output routing. The evaluator sees the
-declared public opcode/type/stage schedule, tensor shapes, and identifiers.
+- public benchmark profile: `matched-profile-v1`;
+- Python 3.12.14, TinyChain 0.17.0, OpenFHE 1.5.1.0.24.4;
+- AMD Ryzen 7 7840HS, CPU 0 pinned for both provider children and the ILC
+  server, with library thread counts fixed to one;
+- OpenFHE `HEStd_128_classic`, generated ring dimension 32768, 50-bit scaling
+  moduli and 60-bit first modulus; workload-minimal depths 6–9 and packed
+  capacities 128–2048;
+- ILC used a deployment-supplied profile with workload-minimal public layout
+  capacities.
 
-The experimental offline ILC mode continues to make **no IND-CPA claim**; the
-CKKS baseline has a stronger established security basis. Performance and
-security must be reported as separate dimensions. Raw receipts belong under
-the ignored `benchmark-results/` directory and should be archived with any
-published report. The receipts for this run are `ilc-offline-aes256.json` and
-the five `ckks-*-repeat3.json` files.
+These numbers measure the current encrypted-incidence interpreter adapters.
+They do not establish a general ILC/CKKS or primitive-kernel speedup: there is
+one process sample and the security properties are unequal. Accordingly the
+machine-readable result sets confidence intervals to `null` and all
+resolved-advantage flags to `false`.
+
+## CKKS matrix-multiplication baseline
+
+OpenFHE exposes CKKS arithmetic, rotations, packing, and key-management
+primitives; it does not prescribe one canonical encrypted GEMM operation.
+Encrypted matrix multiplication is a representation-design problem, and
+published approaches make different tradeoffs among slot count, rotations,
+plaintext masks, multiplicative depth, output layout, and whether outputs can
+be consumed recursively. A benchmark must therefore name and justify the
+concrete CKKS matrix representation it measures.
+
+This protocol uses a recursive blocked SIMD row-product. It was selected
+because both matrix operands are encrypted, it supports rank-2 and batched
+rank-3 inputs, its outputs can feed subsequent supported operations, and it
+fits the declared OpenFHE depth and slot limits for every measured workload.
+It is neither a scalar triple loop nor a diagonal/BSGS matrix method. For an
+`m x k` by `k x n` product, each encrypted left row is expanded across column
+lanes and the encrypted right matrix is blocked by its `k` rows. Each output
+row uses one ciphertext-ciphertext product, exact block reductions, and one
+counted plaintext output mask. The native row-product count is therefore `m`
+per batch rather than `mkn` ciphertext products.
+
+When a public schedule can feed a GEMM output to another operation, the
+provider constructs both recursively usable matrix roles and charges every
+plaintext mask used by that layout conversion. When no later public operation
+can consume the row, public liveness analysis omits those unused layouts;
+terminal output selection carries only the canonical packed matrix. This
+decision uses shapes, levels, and opcode signatures already in the declared
+leakage and never inspects encrypted incidence.
+
+Replication decomposes every requested width into disjoint power-of-two
+chunks, covering exactly the requested slots for non-power-of-two blocks.
+Receipts expose row ciphertext products, output plaintext masks,
+recursive-layout plaintext masks, and recursive versus terminal GEMM counts.
+Those counters describe the selected GEMM kernel rather than every native
+OpenFHE addition, rotation, or key switch; wall-clock timings include every
+operation actually executed.
+
+### Why this is a reasonable comparison
+
+The selected implementation is a complete, validated CKKS realization of the
+same interpreter workload, not a deliberately scalar or functionally weaker
+stand-in. The benchmark includes reusable-output conversion where the workload
+requires it and avoids only work that public liveness analysis proves dead.
+Rank-2, batched rank-3, chained GEMM, selection, malformed layouts, and output
+validation are covered by the executable test suite.
+
+Other legitimate CKKS layouts may perform differently. Row-packed inner
+products, replicated or gapped layouts, coefficient-domain matrix products,
+and compiler-synthesized schedules are useful precedents; see, for example,
+[Lu et al.](https://eprint.iacr.org/2019/145.pdf),
+[Jiang et al.](https://yongsoosong.github.io/files/papers/matrix.pdf),
+[Mishra et al.](https://eprint.iacr.org/2018/663.pdf),
+[Viaduct-HE](https://arxiv.org/abs/2311.06142), and
+[HECO](https://arxiv.org/abs/2202.01649). None is a single OpenFHE GEMM API that
+can be substituted without changing the representation and whole-interpreter
+schedule. The existence of alternatives limits generalization; it does not
+invalidate measurements of the fully specified implementation used here.
+
+The receipt field `optimized_ckks_selector_included=false` records that a
+separate experimental packed-row *selector* was not used. It is not a status
+judgment on GEMM and does not mark the benchmark as blocked. The reportable
+claim remains the observed performance of these two concrete, validated
+encrypted-incidence adapters under the stated protocol.
 
 ## Reproduction
 
-Run the ILC receipt with a separately provisioned evaluator WASM, configured
-service credentials, and deployment-provided opaque configuration:
+First inspect the frozen plan. Dry-run constructs no provider and performs no
+timed work:
+
+```bash
+python -m ilc.executable.benchmark \
+  --matched --dry-run --acknowledge-adapter-scope \
+  --provider ilc --provider ckks \
+  --workload add_chain_v2 \
+  --workload mul_chain \
+  --workload gemm_chain_small \
+  --workload mnist_linear_v1_b1 \
+  --workload mnist_linear_v1_b16
+```
+
+After committing the exact code to measure, run the protocol once on an idle
+Linux host with the live ILC environment and OpenFHE 1.5.x installed. The output
+path must name a new directory:
 
 ```bash
 ILC_OFFLINE_CONFIG_JSON='<deployment-provided JSON>' \
 TC_EVALUATOR_BEARER_TOKEN='<local-evaluator-only token>' \
-PYTHONPATH=src .venv/bin/python -m ilc.executable.benchmark \
-  --workload add_chain \
-  --provider ilc \
-  --allow-experimental-ilc \
-  --repeat 3 \
-  --output-format json \
-  --output-path benchmark-results/ilc-add-chain.json
-```
-
-Run each CKKS workload in a fresh process so OpenFHE contexts do not accumulate:
-
-```bash
-cd ilc-client-public
-PYTHONPATH=src .venv/bin/python -m ilc.executable.benchmark \
+ILC_WASM_PATH='<path to the exact local evaluator WASM>' \
+ILC_CLIENT_WASM_SHA256='<verified 64-character hex digest>' \
+python -m ilc.executable.benchmark \
+  --matched --acknowledge-adapter-scope \
+  --provider ilc --provider ckks \
+  --workload add_chain_v2 \
+  --workload mul_chain \
+  --workload gemm_chain_small \
+  --workload mnist_linear_v1_b1 \
   --workload mnist_linear_v1_b16 \
-  --provider ckks \
-  --repeat 3 \
-  --output-format json \
-  --output-path benchmark-results/ckks-mnist-b16-repeat3.json
+  --process-blocks 1 \
+  --repeat 1 \
+  --matched-wall-clock-seconds 3300 \
+  --matched-order-seed 20260826 \
+  --bootstrap-resamples 10000 \
+  --output-path benchmark-results/matched-<commit-sha>
 ```
 
-Repeat the command for `add_chain`, `mul_chain`, `gemm_chain_small`, and
-`mnist_linear_v1_b1`. Run each CKKS workload in a separate process so its
-OpenFHE context is released before the next measurement.
+The command fails rather than deleting or overwriting an existing output
+directory. Use a new output path for each measurement.
+
+The experimental offline permutation carrier remains explicitly non-IND-CPA;
+the CKKS baseline has a stronger established security basis. Security and
+performance are reported separately. The summary therefore labels ratios as
+adapter-specific and sets `security_equivalent`,
+`optimized_ckks_selector_included`, and `general_he_advantage_authorized` to
+false. The selector flag identifies a separate experimental design that was not
+part of the measured baseline; it is not an admission condition. Broader CKKS
+generalization would require statistically powered measurements and sensitivity
+analysis across other defensible layout choices, since CKKS has no single
+canonical encrypted-GEMM representation.

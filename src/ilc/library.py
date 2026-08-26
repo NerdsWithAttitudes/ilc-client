@@ -79,7 +79,7 @@ class ILCServer(Library):
         *,
         params: dict[str, Any],
         payload_dims: int,
-        nonce_dims: int = 0,
+        redundancy_dims: int = 0,
         representative_dims: int | None = None,
         metric_policy: str = "public-client-default",
         admitted_ops: list[str] | None = None,
@@ -87,7 +87,7 @@ class ILCServer(Library):
         metric_encryption: str = "aes256",
         allow_experimental: bool = False,
         secret_metric: list[int] | None = None,
-        nonce_bound: int = 65536,
+        magnitude_bound: int = (1 << 62) - 1,
         salt_hex: str | None = None,
     ) -> object:
         if metric_encryption not in {"aes256", "hha5"}:
@@ -107,8 +107,8 @@ class ILCServer(Library):
                     "params": params,
                     "secret_metric": secret_metric,
                     "payload_dims": payload_dims,
-                    "nonce_dims": nonce_dims,
-                    "nonce_bound": nonce_bound,
+                    "redundancy_dims": redundancy_dims,
+                    "magnitude_bound": magnitude_bound,
                     "salt_hex": salt_hex,
                     "metric_encryption": metric_encryption,
                     "allow_experimental": True,
@@ -118,7 +118,7 @@ class ILCServer(Library):
         body: dict[str, object] = {
             "params": params,
             "payload_dims": payload_dims,
-            "representative_dims": representative_dims or payload_dims + nonce_dims,
+            "representative_dims": representative_dims or payload_dims + redundancy_dims,
             "metric_policy": metric_policy,
             "admitted_ops": admitted_ops or ["add"],
             "metric_encryption": metric_encryption,
@@ -246,6 +246,8 @@ class ILCClient(Library):
         scale_bits: int | None = None,
     ) -> object:
         if self.mode is ILCMode.OFFLINE:
+            if scale_bits is not None:
+                raise ValueError("offline add derives scale from ciphertext metadata")
             return self._get(
                 "/offline/add",
                 {"eval_public": context, "eval_lhs": lhs, "eval_rhs": rhs},
@@ -269,6 +271,8 @@ class ILCClient(Library):
         scale_bits: int | None = None,
     ) -> object:
         if self.mode is ILCMode.OFFLINE:
+            if scale_bits is not None or witness is not None:
+                raise ValueError("offline mul accepts neither scale_bits nor a witness")
             return self._get(
                 "/offline/mul",
                 {"eval_public": context, "eval_lhs": lhs, "eval_rhs": rhs},
@@ -303,6 +307,8 @@ class ILCClient(Library):
         scale_bits: int | None = None,
     ) -> object:
         if self.mode is ILCMode.OFFLINE:
+            if scale_bits is not None or witness is not None:
+                raise ValueError("offline gemm accepts neither scale_bits nor a witness")
             return self._get(
                 "/offline/gemm",
                 {"eval_public": context, "eval_lhs": lhs, "eval_rhs": rhs},

@@ -56,9 +56,11 @@ at least two declared family members or a deployment capacity policy.
 
 1. The adversary may obtain encryptions of admissible chosen tensors.
 2. It chooses two valid programs `P0` and `P1` admitted by the same fixed public
-   profile, with the same external interface and equal declared leakage
-   `L(P0) = L(P1)`, but different semantic rows, adjacency, or input/output
-   incidence, together with common challenge inputs.
+   profile and frozen external-interface contract. Their realized transcript
+   leakage must be identically distributed under that profile, but need not be
+   pointwise equal under shared compiler coins. The programs may differ in
+   semantic rows, adjacency, or input/output incidence and use common challenge
+   inputs.
 3. The challenger samples `b`, encrypts the incidence and inputs of `Pb`, and
    gives the artifact to the adversary.
 4. The adversary controls evaluation. It may copy, replace, reorder, or apply
@@ -143,8 +145,8 @@ ILC provider still makes no IND-CPA claim.
 The test suite enforces the implementation obligations supporting that game:
 
 - provider artifacts contain no plaintext edge or input/output route copy;
-- independently compiled programs admitted by one fixed profile have equal
-  declared leakage, including when their semantic operation differs;
+- independently compiled programs admitted by one fixed profile have the same
+  frozen challenge contract, including when their semantic operation differs;
 - their evaluator primitive-call traces are identical;
 - hidden incidence remains semantically binding to the decrypted result;
 - opposite encrypted branch choices produce opposite correct outputs while
@@ -156,10 +158,16 @@ The test suite enforces the implementation obligations supporting that game:
 - evaluator views contain no decrypt API or owner secret/credential;
 - execution performs no server request.
 
-Randomized challenge tests couple equal-profile compilations with the same
-compiler coins and obtain identical declared views for every tested coin
-sequence. This identity coupling establishes equality of the induced public-view
-distributions; separate tests compare the primitive-call trace.
+The challenge freezes the public program identifier, fixed-family profile
+identifier and scope, and external input/output identifiers and shapes before
+compilation. Realized node schedules remain declared transcript leakage. Their
+security requirement is distributional equivalence under the fixed-family
+sampler, not pointwise equality under shared random coins. In particular, an
+`{ADD, MUL}` program and an `{ADD}` program consume different numbers of filler
+draws before schedule shuffling and opaque row-ID generation; the same PRNG
+seed can therefore produce different realized public rows even though each
+view has the same fixed-family distribution. Shared-seed identity coupling is
+not used as a proof.
 These are noninterference and correctness tests, not empirical evidence of
 ciphertext indistinguishability. They do not replace the provider reduction or
 create an IND-CPA claim for experimental offline ILC.

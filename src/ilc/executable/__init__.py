@@ -37,11 +37,13 @@ from .adversary import (
     ExecutableLeakage,
     FeedbackBoundary,
     declared_leakage,
+    incidence_challenge_contract,
+    IncidenceChallengeContract,
     validate_evaluator_transcript,
     validate_incidence_challenge,
 )
 from .encrypted_interpreter import direct_traversal_counts
-from .metrics import BenchmarkResult, CSV_COLUMNS, SCHEMA_VERSION
+from .metrics import BenchmarkResult, BenchmarkSample, CSV_COLUMNS, SCHEMA_VERSION
 from .program import (
     EncryptedProgram,
     PlainProgram,
@@ -63,6 +65,7 @@ __all__ = [
     "ActiveEvaluatorCapabilities",
     "BenchmarkConfigurationError",
     "BenchmarkResult",
+    "BenchmarkSample",
     "CSV_COLUMNS",
     "DepthBudgetError",
     "ConditionalReduction",
@@ -77,6 +80,7 @@ __all__ = [
     "ENCRYPTED_GRAPH_TENSOR_NAMES",
     "EXECUTABLE_PROFILE_VERSION",
     "ExecutableLeakage",
+    "IncidenceChallengeContract",
     "EvaluatorEvent",
     "ExecutableProfile",
     "MissingDependencyError",
@@ -108,6 +112,7 @@ __all__ = [
     "compile_nonce_graph",
     "compute_fingerprint",
     "declared_leakage",
+    "incidence_challenge_contract",
     "encrypted_graph_tensor_shapes",
     "direct_traversal_counts",
     "estimate_depth",

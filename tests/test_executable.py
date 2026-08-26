@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib
+import hashlib
 import json
 import os
 import random
@@ -17,6 +18,7 @@ import pytest
 
 from ilc.executable import (
     ACTIVE_EVALUATOR_MODEL,
+    BenchmarkConfigurationError,
     DepthBudgetError,
     ENCRYPTED_GRAPH_TENSOR_NAMES,
     ExecutableProfile,
@@ -35,6 +37,7 @@ from ilc.executable import (
     compare_outputs,
     compile_nonce_graph,
     declared_leakage,
+    incidence_challenge_contract,
     validate_incidence_challenge,
     validate_evaluator_transcript,
 )
@@ -47,6 +50,16 @@ from ilc.executable.benchmark import (
 )
 from ilc.executable.encrypted_interpreter import execute_encrypted_incidence
 from ilc.executable.metrics import SCHEMA_VERSION
+from ilc.executable.matched import (
+    MATCHED_CLAIM_SCOPE,
+    MatchedBenchmarkPlan,
+    _bootstrap_mean_ci,
+    _child_data_directory,
+    _require_clean_commit,
+    _require_measurement_environment,
+    _summarize,
+    matched_dry_run,
+)
 from ilc.executable.providers.ilc import ILCConfig, ILCProvider
 from ilc.executable.providers.ilc import _ciphertext_dict
 from ilc.executable.providers.plaintext import PlaintextProvider
@@ -186,11 +199,11 @@ def test_plaintext_provider_executes_static_select() -> None:
 
 def test_runtime_requires_provider_execute_program() -> None:
     provider = PlaintextProvider()
-    program = WORKLOAD_REGISTRY["add_chain"].program
+    program = WORKLOAD_REGISTRY["add_chain_v2"].program
     encrypted_program = provider.encrypt_program(program)
     inputs = {
         input_id: provider.encrypt_tensor(tensor)
-        for input_id, tensor in WORKLOAD_REGISTRY["add_chain"].plain_inputs.items()
+        for input_id, tensor in WORKLOAD_REGISTRY["add_chain_v2"].plain_inputs.items()
     }
     provider.execute_program = None  # type: ignore[method-assign]
     with pytest.raises(TypeError):
@@ -253,6 +266,8 @@ def test_encrypted_branch_choice_is_hidden_incidence_and_load_bearing() -> None:
             self,
             selector: PlainTensor,
             selections: list[tuple[list[int], list[PlainTensor], tuple[int, ...]]],
+            *,
+            retain_layouts: bool = True,
         ) -> tuple[PlainTensor, ...]:
             self.trace.append(("select_batch", selector.shape, len(selections)))
             return tuple(
@@ -302,7 +317,9 @@ def test_encrypted_branch_choice_is_hidden_incidence_and_load_bearing() -> None:
         profile=profile,
     )
 
-    assert validate_incidence_challenge(true_encoding, false_encoding)
+    assert validate_incidence_challenge(
+        true_encoding, false_encoding
+    ) == incidence_challenge_contract(true_encoding)
     assert true_encoding.tensors["adjacency"] != false_encoding.tensors["adjacency"]
 
     select_row = true_encoding.operations.index(ProgramOp.SELECT)
@@ -387,14 +404,14 @@ def test_encrypted_branch_choice_is_hidden_incidence_and_load_bearing() -> None:
 
 
 def test_nonce_graph_requires_an_explicit_profile() -> None:
-    program = WORKLOAD_REGISTRY["add_chain"].program
+    program = WORKLOAD_REGISTRY["add_chain_v2"].program
 
     with pytest.raises(ProgramValidationError, match="explicit execution profile"):
         compile_nonce_graph(program)
 
 
 def test_profile_commitment_is_canonical_and_schedule_is_load_bearing() -> None:
-    program = WORKLOAD_REGISTRY["add_chain"].program
+    program = WORKLOAD_REGISTRY["add_chain_v2"].program
     profile = _derived_profile(program)
     equivalent = _derived_profile(program)
     encoding = compile_nonce_graph(program, rng=random.Random(19), profile=profile)
@@ -421,7 +438,7 @@ def test_nonce_graph_randomization_preserves_public_contract() -> None:
     right = compile_nonce_graph(program, rng=random.Random(2), profile=profile)
     assert left.row_ids != right.row_ids
     assert left.tensors["adjacency"].values != right.tensors["adjacency"].values
-    assert left.node_shapes == right.node_shapes or sorted(left.node_shapes) == sorted(right.node_shapes)
+    assert Counter(left.node_shapes) == Counter(right.node_shapes)
     assert left.real_node_count == right.real_node_count == len(program.nodes)
 
     with pytest.raises(ValueError, match="fixed-family"):
@@ -481,6 +498,8 @@ def test_active_incidence_tampering_changes_semantics_without_changing_trace() -
             self,
             selector: PlainTensor,
             selections: list[tuple[list[int], list[PlainTensor], tuple[int, ...]]],
+            *,
+            retain_layouts: bool = True,
         ) -> tuple[PlainTensor, ...]:
             self.trace.append(("select_batch", selector.shape, len(selections)))
             return tuple(
@@ -523,7 +542,7 @@ def test_active_incidence_tampering_changes_semantics_without_changing_trace() -
     left = compile_nonce_graph(left_program, rng=random.Random(91), profile=profile)
     right = compile_nonce_graph(right_program, rng=random.Random(91), profile=profile)
 
-    assert validate_incidence_challenge(left, right) == declared_leakage(left)
+    assert validate_incidence_challenge(left, right) == incidence_challenge_contract(left)
     assert left.tensors["adjacency"] != right.tensors["adjacency"]
 
     def executable(encoding: Any) -> SimpleNamespace:
@@ -595,18 +614,18 @@ def test_fixed_profile_hides_which_public_operation_rows_are_semantic() -> None:
         rng=random.Random(104),
         profile=_derived_profile(right_program),
     )
-    with pytest.raises(ValueError, match="equal declared leakage"):
+    with pytest.raises(ValueError, match="same frozen contract"):
         validate_incidence_challenge(derived_left, derived_right)
 
     left = compile_nonce_graph(left_program, rng=random.Random(104), profile=profile)
     right = compile_nonce_graph(right_program, rng=random.Random(104), profile=profile)
 
-    assert validate_incidence_challenge(left, right) == declared_leakage(left)
+    assert validate_incidence_challenge(left, right) == incidence_challenge_contract(left)
     assert Counter(left.operations) == Counter(right.operations)
     assert left.tensors["output_selector"] != right.tensors["output_selector"]
 
 
-def test_fixed_profile_challenge_views_have_an_identity_coupling() -> None:
+def test_fixed_profile_challenge_contract_is_seed_independent() -> None:
     left_program = PlainProgram(
         id="randomized-fixed-profile-challenge",
         nodes=(
@@ -641,12 +660,45 @@ def test_fixed_profile_challenge_views_have_an_identity_coupling() -> None:
             rng=random.Random(compiler_seed),
             profile=profile,
         )
-        assert validate_incidence_challenge(left, right) == declared_leakage(left)
+        assert validate_incidence_challenge(left, right) == incidence_challenge_contract(left)
+
+
+def test_fixed_profile_admits_unequal_operation_counts_without_identity_coupling() -> None:
+    left_program = PlainProgram(
+        id="unequal-count-challenge",
+        nodes=(
+            _input("a", (2,)),
+            _input("b", (2,)),
+            _op("hidden_mul", ProgramOp.MUL, ("a", "b"), (2,)),
+            _op("result", ProgramOp.ADD, ("a", "b"), (2,)),
+        ),
+        input_ids=("a", "b"),
+        output_ids=("result",),
+    )
+    right_program = PlainProgram(
+        id="unequal-count-challenge",
+        nodes=(
+            _input("a", (2,)),
+            _input("b", (2,)),
+            _op("result", ProgramOp.ADD, ("a", "b"), (2,)),
+        ),
+        input_ids=("a", "b"),
+        output_ids=("result",),
+    )
+    profile = ExecutableProfile.for_programs((left_program, right_program))
+    realized_difference = False
+    for seed in range(64):
+        left = compile_nonce_graph(left_program, rng=random.Random(seed), profile=profile)
+        right = compile_nonce_graph(right_program, rng=random.Random(seed), profile=profile)
+        validate_incidence_challenge(left, right)
+        realized_difference |= left.operations != right.operations
+        assert declared_leakage(left) != declared_leakage(right)
+    assert realized_difference
 
 
 def test_workload_registry_and_fixture() -> None:
     assert set(WORKLOAD_REGISTRY) == {
-        "add_chain",
+        "add_chain_v2",
         "mul_chain",
         "gemm_chain_small",
         "mnist_linear_v1_b1",
@@ -661,18 +713,302 @@ def test_workload_registry_and_fixture() -> None:
 
 def test_run_benchmark_plaintext_schema() -> None:
     result = run_benchmark(
-        BenchmarkConfig(("add_chain", "gemm_chain_small"), ("plaintext",), repeat=1),
+        BenchmarkConfig(("add_chain_v2", "gemm_chain_small"), ("plaintext",), repeat=1),
         {"plaintext": PlaintextProvider()},
     )
     assert [item.schema_version for item in result] == [SCHEMA_VERSION, SCHEMA_VERSION]
     assert all(item.passed_validation for item in result)
     assert all(item.comparison_time_s == item.execution_time_s for item in result)
     assert all("excludes" in item.comparison_scope for item in result)
+    assert all(item.warmup_count == 1 for item in result)
+    assert all(len(item.samples) == 1 for item in result)
+    assert all(item.samples[0].passed_validation for item in result)
+    assert all(item.environment_metadata for item in result)
+    assert all(
+        item.operation_count_scope == "logical plaintext node dispatches only"
+        for item in result
+    )
     assert result[0].primitive_operation_count_estimate == {"ciphertext_add": 4, "ciphertext_mul": 0}
     for item in result:
         counts = item.interpreter_operation_count
         assert counts is not None
         assert counts["logical_node_dispatches"] == item.real_node_count
+
+
+def test_encrypted_benchmark_requires_one_workload_and_provider_per_process() -> None:
+    with pytest.raises(BenchmarkConfigurationError, match="one provider and one workload"):
+        BenchmarkConfig(("add_chain_v2", "mul_chain"), ("ckks",), repeat=1)
+    with pytest.raises(BenchmarkConfigurationError, match="one provider and one workload"):
+        BenchmarkConfig(("add_chain_v2",), ("ilc", "ckks"), repeat=1)
+
+
+def test_matched_protocol_plan_is_predeclared_without_running_providers() -> None:
+    plan = MatchedBenchmarkPlan(
+        workloads=("add_chain_v2", "mul_chain"),
+        process_blocks=5,
+        iterations_per_process=5,
+        order_seed=17,
+        bootstrap_resamples=1_000,
+    )
+    manifest = matched_dry_run(plan)
+    assert manifest["claim_scope"] == MATCHED_CLAIM_SCOPE
+    assert manifest["outlier_policy"] == "no timing outliers removed"
+    assert manifest["optimized_ckks_selector_included"] is False
+    assert manifest["general_he_advantage_authorized"] is False
+    assert manifest["security_equivalent"] is False
+    assert len(manifest["provider_orders"]["add_chain_v2"]) == 5
+    assert all(
+        sorted(order) == ["ckks", "ilc"]
+        for orders in manifest["provider_orders"].values()
+        for order in orders
+    )
+    for orders in manifest["provider_orders"].values():
+        first = [order[0] for order in orders]
+        assert abs(first.count("ilc") - first.count("ckks")) <= 1
+    assert matched_dry_run(plan) == manifest
+
+
+def test_matched_protocol_rejects_empty_sampling_and_has_stable_ci() -> None:
+    with pytest.raises(BenchmarkConfigurationError, match="positive integer"):
+        MatchedBenchmarkPlan(
+            workloads=("add_chain_v2",),
+            process_blocks=0,
+            iterations_per_process=1,
+        )
+    assert _bootstrap_mean_ci((1.0, 2.0, 3.0, 4.0, 5.0), 1_000, 7) == (
+        1.8,
+        4.0,
+    )
+
+
+def test_matched_children_use_isolated_persisted_data_directories(tmp_path: Path) -> None:
+    directories = {
+        _child_data_directory(str(tmp_path), workload, 0, provider)
+        for workload in ("add_chain_v2", "mul_chain")
+        for provider in ("ilc", "ckks")
+    }
+    assert len(directories) == 4
+    assert all(path.parent == tmp_path.resolve() for path in directories)
+
+
+def test_matched_protocol_rejects_untracked_source_files(tmp_path: Path) -> None:
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    subprocess.run(
+        ["git", "config", "user.email", "benchmark@example.invalid"],
+        cwd=tmp_path,
+        check=True,
+    )
+    subprocess.run(
+        ["git", "config", "user.name", "Benchmark Test"],
+        cwd=tmp_path,
+        check=True,
+    )
+    tracked = tmp_path / "tracked.txt"
+    tracked.write_text("committed\n", encoding="utf-8")
+    subprocess.run(["git", "add", "tracked.txt"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-qm", "fixture"], cwd=tmp_path, check=True)
+    assert len(_require_clean_commit(tmp_path)) == 40
+
+    (tmp_path / "untracked.py").write_text("value = 1\n", encoding="utf-8")
+    with pytest.raises(BenchmarkConfigurationError, match="untracked"):
+        _require_clean_commit(tmp_path)
+
+
+def test_matched_protocol_binds_declared_hash_to_actual_wasm(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    wasm = tmp_path / "cipher.wasm"
+    wasm.write_bytes(b"\0asm-benchmark-fixture")
+    digest = hashlib.sha256(wasm.read_bytes()).hexdigest()
+    monkeypatch.setenv("ILC_OFFLINE_CONFIG_JSON", '{"configured":true}')
+    monkeypatch.setenv("TC_EVALUATOR_BEARER_TOKEN", "evaluator-token")
+    monkeypatch.setenv("ILC_BENCHMARK_SERVER_CPU", "3")
+    monkeypatch.setenv("ILC_WASM_PATH", str(wasm))
+    monkeypatch.setenv("ILC_CLIENT_WASM_SHA256", digest)
+    _require_measurement_environment(tmp_path)
+
+    monkeypatch.setenv("ILC_CLIENT_WASM_SHA256", "0" * 64)
+    with pytest.raises(BenchmarkConfigurationError, match="does not match"):
+        _require_measurement_environment(tmp_path)
+
+    wasm.unlink()
+    with pytest.raises(BenchmarkConfigurationError, match="local WASM artifact"):
+        _require_measurement_environment(tmp_path)
+
+
+def test_matched_cli_dry_run_constructs_plan_without_measurement() -> None:
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "ilc.executable.benchmark",
+            "--matched",
+            "--dry-run",
+            "--acknowledge-adapter-scope",
+            "--workload",
+            "add_chain_v2",
+            "--provider",
+            "ilc",
+            "--provider",
+            "ckks",
+        ],
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    manifest = json.loads(completed.stdout)
+    assert manifest["process_blocks"] == 1
+    assert manifest["iterations_per_process"] == 1
+    assert manifest["wall_clock_budget_s"] == 3_300
+    assert manifest["inferential_advantage_authorized"] is False
+    assert manifest["claim_scope"] == MATCHED_CLAIM_SCOPE
+
+
+def test_matched_summary_uses_process_means_and_preserves_claim_boundary() -> None:
+    plan = MatchedBenchmarkPlan(
+        workloads=("add_chain_v2",),
+        process_blocks=5,
+        iterations_per_process=5,
+        bootstrap_resamples=1_000,
+    )
+    environment = {
+        "benchmark_commit_sha": "a" * 40,
+        "python_version": "3.12.0",
+        "python_implementation": "CPython",
+        "platform": "test-platform",
+        "machine": "x86_64",
+        "cpu_model": "test-cpu",
+        "logical_cpu_count": 1,
+        "cpu_affinity": [3],
+        "ilc_server_cpu_affinity": 3,
+        "physical_memory_bytes": 1024,
+        "thread_limits": {"OMP_NUM_THREADS": "1"},
+        "package_versions": {"ilc": "0.1.0", "openfhe": "1.5.0"},
+        "client_wasm_sha256": "b" * 64,
+    }
+    records = []
+    for block in range(5):
+        for order_index, provider in enumerate(("ilc", "ckks")):
+            execution = float(block + 1) * (1.0 if provider == "ilc" else 2.0)
+            result = {
+                "execution_profile_id": "profile",
+                "execution_profile_scope": "fixed-family",
+                "adjacency_shape": [14, 28],
+                "output_shapes": {"result": [8]},
+                "logical_operation_count": 4,
+                "real_node_count": 9,
+                "nonce_node_count": 5,
+                "augmented_node_count": 14,
+                "absolute_tolerance": 1e-6,
+                "relative_tolerance": 1e-3,
+                "environment_metadata": dict(environment),
+                "samples": [
+                    {"encoding_fingerprint": f"{iteration:064x}"}
+                    for iteration in range(5)
+                ],
+                "provider_setup_time_s": 0.5,
+                "compilation_time_s": 0.1,
+                "encryption_time_s": 0.2,
+                "execution_time_s": execution,
+                "comparison_time_s": execution,
+                "decryption_time_s": 0.3,
+                "total_time_s": execution + 0.6,
+            }
+            records.append(
+                {
+                    "workload": "add_chain_v2",
+                    "block": block,
+                    "provider": provider,
+                    "order_index": order_index,
+                    "path": f"receipt-{block}-{provider}.json",
+                    "result": result,
+                }
+            )
+    summary = _summarize(plan, records, "a" * 40, 3)
+    workload = summary["workloads"]["add_chain_v2"]
+    assert workload["ckks_over_ilc_geometric_mean_ratio"] == pytest.approx(2.0)
+    assert workload["observed_ckks_over_ilc_ratios_by_scope"][
+        "execution_time_s"
+    ] == pytest.approx(2.0)
+    assert workload["adapter_specific_ilc_advantage_resolved"] is True
+    assert workload["phase_statistics"]["ilc"]["execution_time_s"]["process_count"] == 5
+    assert summary["general_he_advantage_authorized"] is False
+    assert summary["security_equivalent"] is False
+
+
+def test_single_shot_matched_summary_does_not_manufacture_inference() -> None:
+    plan = MatchedBenchmarkPlan(
+        workloads=("add_chain_v2",),
+        process_blocks=1,
+        iterations_per_process=1,
+        bootstrap_resamples=1_000,
+    )
+    environment = {
+        "benchmark_commit_sha": "a" * 40,
+        "python_version": "3.12.0",
+        "python_implementation": "CPython",
+        "platform": "test-platform",
+        "machine": "x86_64",
+        "cpu_model": "test-cpu",
+        "logical_cpu_count": 1,
+        "cpu_affinity": [3],
+        "ilc_server_cpu_affinity": 3,
+        "physical_memory_bytes": 1024,
+        "thread_limits": {"OMP_NUM_THREADS": "1"},
+        "package_versions": {"ilc": "0.1.0", "openfhe": "1.5.0"},
+        "client_wasm_sha256": "b" * 64,
+    }
+    records = []
+    for order_index, provider in enumerate(("ilc", "ckks")):
+        execution = 1.0 if provider == "ilc" else 2.0
+        records.append(
+            {
+                "workload": "add_chain_v2",
+                "block": 0,
+                "provider": provider,
+                "order_index": order_index,
+                "path": f"receipt-{provider}.json",
+                "result": {
+                    "execution_profile_id": "profile",
+                    "execution_profile_scope": "fixed-family",
+                    "adjacency_shape": [14, 28],
+                    "output_shapes": {"result": [8]},
+                    "logical_operation_count": 4,
+                    "real_node_count": 9,
+                    "nonce_node_count": 5,
+                    "augmented_node_count": 14,
+                    "absolute_tolerance": 1e-6,
+                    "relative_tolerance": 1e-3,
+                    "environment_metadata": dict(environment),
+                    "samples": [{"encoding_fingerprint": "0" * 64}],
+                    "provider_setup_time_s": 0.5,
+                    "compilation_time_s": 0.1,
+                    "encryption_time_s": 0.2,
+                    "execution_time_s": execution,
+                    "comparison_time_s": execution,
+                    "decryption_time_s": 0.3,
+                    "total_time_s": execution + 0.6,
+                },
+            }
+        )
+
+    summary = _summarize(plan, records, "a" * 40, 3)
+    workload = summary["workloads"]["add_chain_v2"]
+    assert workload["ckks_over_ilc_geometric_mean_ratio"] == pytest.approx(2.0)
+    assert workload["ckks_over_ilc_ratio_95pct_bootstrap_ci"] is None
+    assert workload["observed_ckks_over_ilc_ratios_by_scope"][
+        "cold_lifecycle_with_setup_time_s"
+    ] == pytest.approx((2.0 + 1.1) / (1.0 + 1.1))
+    assert workload["adapter_specific_ilc_advantage_resolved"] is False
+    assert workload["adapter_specific_ckks_advantage_resolved"] is False
+    assert workload["no_resolved_difference"] is True
+    for provider in ("ilc", "ckks"):
+        process = workload["phase_statistics"][provider]["execution_time_s"]
+        assert process["process_count"] == 1
+        assert process["standard_deviation_s"] is None
+        assert process["coefficient_of_variation"] is None
+        assert process["mean_95pct_bootstrap_ci_s"] is None
 
 
 def test_output_validation_mismatches_return_failed_result() -> None:
@@ -698,7 +1034,7 @@ def test_benchmark_cli_plaintext_json() -> None:
             "-m",
             "ilc.executable.benchmark",
             "--workload",
-            "add_chain",
+            "add_chain_v2",
             "--provider",
             "plaintext",
             "--repeat",
@@ -743,25 +1079,142 @@ def test_ckks_module_import_is_lazy() -> None:
     subprocess.run([sys.executable, "-c", script], check=True)
 
 
-def test_ckks_provider_missing_dependency_or_depth_check() -> None:
+def test_ckks_exact_width_replication_and_gemm_accounting() -> None:
+    ckks = importlib.import_module("ilc.executable.providers.ckks")
+    for width in range(1, 130):
+        covered = []
+        for exponent, offset in ckks._exact_width_chunks(width):
+            covered.extend(range(offset, offset + (1 << exponent)))
+        assert covered == list(range(width))
+
+    chain = WORKLOAD_REGISTRY["gemm_chain_small"].program
+    chain_encoding = compile_nonce_graph(chain, profile=_derived_profile(chain))
+    chain_counts = ckks._gemm_kernel_counts(chain_encoding)
+    assert chain_counts == {
+        "gemm_row_ciphertext_products": 8,
+        "gemm_output_plaintext_masks": 8,
+        "gemm_recursive_layout_plaintext_masks": 8,
+        "gemm_recursive_outputs": 2,
+        "gemm_terminal_outputs": 2,
+    }
+
+    mnist = WORKLOAD_REGISTRY["mnist_linear_v1_b16"].program
+    mnist_encoding = compile_nonce_graph(mnist, profile=_derived_profile(mnist))
+    mnist_counts = ckks._gemm_kernel_counts(mnist_encoding)
+    assert mnist_counts["gemm_row_ciphertext_products"] == 32
+    assert mnist_counts["gemm_recursive_layout_plaintext_masks"] == 0
+    assert mnist_counts["gemm_recursive_outputs"] == 0
+    assert mnist_counts["gemm_terminal_outputs"] == 2
+
+
+def test_ckks_blocked_gemm_exact_model_handles_non_power_of_two_widths() -> None:
+    ckks = importlib.import_module("ilc.executable.providers.ckks")
+
+    class Packed:
+        def __init__(self, values: list[float]) -> None:
+            self.values = values
+            self.length = len(values)
+
+        def SetLength(self, length: int) -> None:
+            self.length = length
+
+        def GetRealPackedValue(self) -> list[float]:
+            return self.values[: self.length]
+
+    class ExactSIMDContext:
+        def __init__(self, width: int) -> None:
+            self.width = width
+
+        def MakeCKKSPackedPlaintext(self, values: list[float]) -> Packed:
+            return Packed(list(values) + [0.0] * (self.width - len(values)))
+
+        def Encrypt(self, _key: object, plaintext: Packed) -> tuple[float, ...]:
+            return tuple(plaintext.values)
+
+        def Decrypt(self, _key: object, ciphertext: tuple[float, ...]) -> Packed:
+            return Packed(list(ciphertext))
+
+        def EvalAdd(
+            self, lhs: tuple[float, ...], rhs: tuple[float, ...]
+        ) -> tuple[float, ...]:
+            return tuple(left + right for left, right in zip(lhs, rhs))
+
+        def EvalMult(
+            self, lhs: tuple[float, ...], rhs: tuple[float, ...] | Packed
+        ) -> tuple[float, ...]:
+            right = rhs.values if isinstance(rhs, Packed) else rhs
+            return tuple(left * value for left, value in zip(lhs, right))
+
+        def EvalRotate(
+            self, values: tuple[float, ...], amount: int
+        ) -> tuple[float, ...]:
+            return tuple(values[(index + amount) % self.width] for index in range(self.width))
+
+    config = ckks.CKKSConfig(multiplicative_depth=10, batch_size=32)
+    provider = object.__new__(ckks.CKKSProvider)
+    provider._config = config
+    provider._session = SimpleNamespace(
+        session_id="exact-simd",
+        _context=ExactSIMDContext(config.batch_size),
+        _public_key=object(),
+    )
+    provider._secret_key = object()
+    provider._mask_cache = {}
+    provider._prefix_mask_cache = {}
+
+    lhs = provider.encrypt_tensor(PlainTensor(tuple(range(1, 7)), (2, 3)))
+    rhs = provider.encrypt_tensor(PlainTensor(tuple(range(1, 16)), (3, 5)))
+    third = provider.encrypt_tensor(PlainTensor(tuple(range(1, 11)), (5, 2)))
+    product = provider.gemm(lhs, rhs)
+    assert provider.decrypt_tensor(product).values == pytest.approx(
+        (46, 52, 58, 64, 70, 100, 115, 130, 145, 160)
+    )
+    terminal_product = provider.gemm(lhs, rhs, recursive=False)
+    selector = provider.encrypt_tensor(PlainTensor((0, 1), (2,)))
+    selected = provider.select_batch(
+        selector,
+        (([0, 1], [product, terminal_product], (2, 5)),),
+        retain_layouts=False,
+    )[0]
+    assert selected._gemm_lhs_rows == ()
+    assert selected._gemm_rhs_batches == ()
+    assert provider.decrypt_tensor(selected).values == pytest.approx(
+        (46, 52, 58, 64, 70, 100, 115, 130, 145, 160)
+    )
+    chained = provider.decrypt_tensor(provider.gemm(product, third))
+    assert chained.values == pytest.approx((1570, 1860, 3550, 4200))
+
+
+def test_ckks_provider_missing_dependency_or_semantic_validation() -> None:
     ckks = importlib.import_module("ilc.executable.providers.ckks")
     try:
         provider = ckks.CKKSProvider(ckks.CKKSConfig(multiplicative_depth=1, batch_size=32))
     except MissingDependencyError:
         return
+    provider.validate_program(WORKLOAD_REGISTRY["mul_chain"].program)
+
+
+@pytest.mark.integration
+@pytest.mark.ckks
+def test_ckks_depth_is_validated_once_against_supplied_encoding() -> None:
+    pytest.importorskip("openfhe")
+    ckks = importlib.import_module("ilc.executable.providers.ckks")
+    provider = ckks.CKKSProvider(
+        ckks.CKKSConfig(multiplicative_depth=1, batch_size=32)
+    )
     program = WORKLOAD_REGISTRY["mul_chain"].program
-    with pytest.raises(DepthBudgetError):
-        provider.validate_program(program)
+    provider.validate_program(program)
+    encoding = compile_nonce_graph(program, profile=_derived_profile(program))
+    with pytest.raises(DepthBudgetError, match="execution profile"):
+        provider.encrypt_program(program, encoding=encoding)
 
 
 @pytest.mark.integration
 @pytest.mark.ckks
 def test_ckks_evaluator_view_contains_no_secret_key_or_decrypt_api() -> None:
+    pytest.importorskip("openfhe")
     ckks = importlib.import_module("ilc.executable.providers.ckks")
-    try:
-        provider = ckks.CKKSProvider(ckks.CKKSConfig(multiplicative_depth=1, batch_size=32))
-    except MissingDependencyError:
-        return
+    provider = ckks.CKKSProvider(ckks.CKKSConfig(multiplicative_depth=1, batch_size=32))
 
     evaluator = provider.evaluator_view()
 
@@ -772,11 +1225,9 @@ def test_ckks_evaluator_view_contains_no_secret_key_or_decrypt_api() -> None:
 @pytest.mark.integration
 @pytest.mark.ckks
 def test_ckks_encrypted_incidence_artifact_has_no_plaintext_graph() -> None:
+    pytest.importorskip("openfhe")
     ckks = importlib.import_module("ilc.executable.providers.ckks")
-    try:
-        provider = ckks.CKKSProvider(ckks.CKKSConfig(multiplicative_depth=8, batch_size=64))
-    except MissingDependencyError:
-        return
+    provider = ckks.CKKSProvider(ckks.CKKSConfig(multiplicative_depth=8, batch_size=64))
     program = PlainProgram(
         id="encrypted_branch_artifact",
         nodes=(
@@ -790,7 +1241,7 @@ def test_ckks_encrypted_incidence_artifact_has_no_plaintext_graph() -> None:
     encoding = compile_nonce_graph(program, profile=_derived_profile(program))
     encrypted_program = provider.encrypt_program(program, encoding=encoding)
     assert not hasattr(encrypted_program, "graph")
-    assert encrypted_program.profile_id
+    assert encrypted_program.profile_id == encoding.profile_id
     assert not hasattr(encrypted_program, "real_node_count")
     assert not hasattr(encrypted_program, "nonce_node_count")
     assert not hasattr(encrypted_program, "branch")
@@ -813,7 +1264,7 @@ def test_ckks_encrypted_incidence_artifact_has_no_plaintext_graph() -> None:
     assert valid.values == pytest.approx((1.0, 2.0), abs=1e-5)
 
 
-def test_ckks_benchmark_cli_skips_without_openfhe() -> None:
+def test_ckks_benchmark_cli_fails_without_openfhe() -> None:
     try:
         import openfhe  # type: ignore[import-not-found]  # noqa: F401
     except Exception:
@@ -823,7 +1274,7 @@ def test_ckks_benchmark_cli_skips_without_openfhe() -> None:
                 "-m",
                 "ilc.executable.benchmark",
                 "--workload",
-                "add_chain",
+                "add_chain_v2",
                 "--provider",
                 "ckks",
                 "--repeat",
@@ -833,11 +1284,10 @@ def test_ckks_benchmark_cli_skips_without_openfhe() -> None:
             ],
             text=True,
             capture_output=True,
-            check=True,
+            check=False,
         )
-        payload = json.loads(completed.stdout)
-        assert payload["skipped"] is True
-        assert payload["results"] == []
+        assert completed.returncode != 0
+        assert '"skipped": true' not in completed.stdout.lower()
 
 
 def test_ilc_default_mode_encrypts_adds_and_decrypts(
@@ -876,13 +1326,23 @@ def test_ilc_default_mode_encrypts_adds_and_decrypts(
     rhs = provider.encrypt_tensor(PlainTensor((1.0, 2.0), (2,)))
     assert provider.add(lhs, rhs).shape == (2,)
     with pytest.raises(UnsupportedOperationError):
-        provider.encrypt_program(WORKLOAD_REGISTRY["add_chain"].program)
+        provider.encrypt_program(WORKLOAD_REGISTRY["add_chain_v2"].program)
     assert provider.decrypt_tensor(lhs) == PlainTensor((1.0, 2.0), (2,))
 
 
 def test_ilc_provider_rejects_offline_without_explicit_opt_in() -> None:
     with pytest.raises(ValueError, match="no IND-CPA claim"):
         ILCConfig(mode="offline")
+
+
+def test_ilc_offline_evaluator_requires_nonempty_credential() -> None:
+    provider = ILCProvider(
+        ILCConfig(mode="offline", allow_experimental=True),
+        public_context={"payload_dims": 8},
+        evaluator_token="  ",
+    )
+    with pytest.raises(ProviderConfigurationError, match="non-empty evaluator credential"):
+        provider.evaluator_view()
 
 
 def test_ilc_evaluator_view_has_no_server_or_decrypt_credential() -> None:
@@ -905,23 +1365,23 @@ def test_ilc_evaluator_view_has_no_server_or_decrypt_credential() -> None:
 def test_ilc_offline_provider_preserves_batched_gemm_shape(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def ciphertext(shape: list[int]) -> dict[str, Any]:
-        return {
+    class OpaqueCiphertext(dict[str, Any]):
+        def to_dict(self) -> dict[str, Any]:
+            return dict(self)
+
+    def ciphertext(shape: list[int]) -> OpaqueCiphertext:
+        return OpaqueCiphertext({
             "opaque": "ciphertext",
-            "key_id": [1] * 16,
-            "params_id": [9] * 16,
-            "budget_log2": 4,
-            "max_budget_log2": None,
             "shape": shape,
-        }
+        })
 
     def fake_execute(op: Any, **_: Any) -> Any:
         if op.path.endswith("/offline/setup"):
             return {
                 "body": {
                     "OfflineSetup": {
-                        "public": {"cipher_metric": [3, 5]},
-                        "context": {"version": 1, "context_id": [4] * 16},
+                        "public": {"layout_capacity": 8},
+                        "context": {"opaque": "private-context"},
                     }
                 }
             }
@@ -943,10 +1403,11 @@ def test_ilc_offline_provider_preserves_batched_gemm_shape(
         ILCConfig(
             scale_bits=4,
             payload_dims=8,
-            nonce_dims=2,
+            redundancy_dims=2,
             mode="offline",
             allow_experimental=True,
-        )
+        ),
+        evaluator_token="local-evaluation-token",
     )
     lhs = provider.encrypt_tensor(PlainTensor(tuple(range(8)), (2, 2, 2)))
     rhs = provider.encrypt_tensor(PlainTensor((1.0, 0.0, 0.0, 1.0), (2, 2)))
@@ -962,16 +1423,16 @@ def test_ilc_offline_executes_adjacency_tensor_without_server_round_trips(
     scale_bits = 8
     scale = 1 << scale_bits
 
-    def ciphertext(values: list[int], shape: list[int]) -> dict[str, Any]:
-        return {
+    class OpaqueCiphertext(dict[str, Any]):
+        def to_dict(self) -> dict[str, Any]:
+            return dict(self)
+
+    def ciphertext(values: list[int], shape: list[int]) -> OpaqueCiphertext:
+        return OpaqueCiphertext({
             "values": values,
             "opaque": "ciphertext",
-            "key_id": [1] * 16,
-            "params_id": [9] * 16,
-            "budget_log2": 8,
-            "max_budget_log2": 120,
             "shape": shape,
-        }
+        })
 
     def response(value: dict[str, Any]) -> dict[str, Any]:
         return {"eval_ciphertext": value}
@@ -982,11 +1443,8 @@ def test_ilc_offline_executes_adjacency_tensor_without_server_round_trips(
             return {
                 "body": {
                     "OfflineSetup": {
-                        "public": {
-                            "cipher_metric": [3, 5],
-                            "payload_dims": op.body["payload_dims"],
-                        },
-                        "context": {"version": 1, "context_id": [4] * 16},
+                        "public": {"layout_capacity": op.body["payload_dims"]},
+                        "context": {"opaque": "private-context"},
                     }
                 }
             }
@@ -1047,7 +1505,8 @@ def test_ilc_offline_executes_adjacency_tensor_without_server_round_trips(
             scale_bits=scale_bits,
             mode="offline",
             allow_experimental=True,
-        )
+        ),
+        evaluator_token="local-evaluation-token",
     )
     program = PlainProgram(
         id="encrypted-all-ops",
@@ -1067,7 +1526,7 @@ def test_ilc_offline_executes_adjacency_tensor_without_server_round_trips(
     assert encrypted_program.adjacency.kind == "exact"
     assert encrypted_program.input_selector.kind == "exact"
     assert encrypted_program.output_selector.kind == "exact"
-    assert encrypted_program.profile_id
+    assert encrypted_program.profile_id == encoding.profile_id
     assert not hasattr(encrypted_program, "nonce_node_count")
     assert encrypted_program.adjacency.shape == (
         len(encrypted_program.row_ids),
@@ -1203,12 +1662,84 @@ def test_ckks_provider_optional_integration() -> None:
 
 
 @pytest.mark.integration
+@pytest.mark.ckks
+def test_ckks_blocked_layouts_cover_batched_chained_gemm_and_selection() -> None:
+    pytest.importorskip("openfhe")
+    ckks = importlib.import_module("ilc.executable.providers.ckks")
+    provider = ckks.CKKSProvider(
+        ckks.CKKSConfig(multiplicative_depth=10, batch_size=128)
+    )
+
+    lhs = provider.encrypt_tensor(PlainTensor((1, 2, 3, 4), (2, 2)))
+    rhs = provider.encrypt_tensor(PlainTensor((5, 6, 7, 8), (2, 2)))
+    third = provider.encrypt_tensor(PlainTensor((1, 0, 0, 1), (2, 2)))
+    assert len(lhs._gemm_lhs_rows) == 2
+    assert len(lhs._gemm_rhs_batches) == 1
+    chained = provider.decrypt_tensor(provider.gemm(provider.gemm(lhs, rhs), third))
+    assert chained.values == pytest.approx((19, 22, 43, 50), abs=1e-4, rel=1e-3)
+
+    terminal = provider.gemm(lhs, rhs, recursive=False)
+    assert terminal._gemm_lhs_rows == ()
+    assert terminal._gemm_rhs_batches == ()
+    assert provider.decrypt_tensor(terminal).values == pytest.approx(
+        (19, 22, 43, 50), abs=1e-4, rel=1e-3
+    )
+
+    batch_lhs = provider.encrypt_tensor(
+        PlainTensor((1, 2, 3, 4, 2, 0, 0, 2), (2, 2, 2))
+    )
+    batch_rhs = provider.encrypt_tensor(
+        PlainTensor((1, 0, 0, 1, 3, 4, 5, 6), (2, 2, 2))
+    )
+    batched = provider.decrypt_tensor(provider.gemm(batch_lhs, batch_rhs))
+    assert batched.values == pytest.approx(
+        (1, 2, 3, 4, 6, 8, 10, 12), abs=1e-4, rel=1e-3
+    )
+
+    selector = provider.encrypt_tensor(PlainTensor((0, 1), (2,)))
+    selected = provider.select_batch(selector, (([0, 1], [lhs, rhs], (2, 2)),))[0]
+    assert len(selected._gemm_lhs_rows) == 2
+    assert len(selected._gemm_rhs_batches) == 1
+    assert provider.decrypt_tensor(selected).values == pytest.approx(
+        (5, 6, 7, 8),
+        abs=1e-4,
+        rel=1e-3,
+    )
+
+
+@pytest.mark.integration
+@pytest.mark.ckks
+def test_ckks_layout_validation_is_fail_closed_and_program_order_independent() -> None:
+    pytest.importorskip("openfhe")
+    ckks = importlib.import_module("ilc.executable.providers.ckks")
+    provider = ckks.CKKSProvider(
+        ckks.CKKSConfig(multiplicative_depth=10, batch_size=128)
+    )
+    before = provider.encrypt_tensor(PlainTensor((1, 2, 3, 4), (2, 2)))
+    program = WORKLOAD_REGISTRY["gemm_chain_small"].program
+    provider.encrypt_program(
+        program,
+        encoding=compile_nonce_graph(program, profile=_derived_profile(program)),
+    )
+    after = provider.encrypt_tensor(PlainTensor((1, 2, 3, 4), (2, 2)))
+    assert (len(before._gemm_lhs_rows), len(before._gemm_rhs_batches)) == (2, 1)
+    assert (len(after._gemm_lhs_rows), len(after._gemm_rhs_batches)) == (2, 1)
+
+    malformed = replace(after, _gemm_rhs_batches=())
+    with pytest.raises(ProviderConfigurationError, match="incomplete GEMM rhs layout"):
+        provider.add(before, malformed)
+    selector = provider.encrypt_tensor(PlainTensor((1, 0), (2,)))
+    with pytest.raises(ProviderConfigurationError, match="incomplete GEMM rhs layout"):
+        provider.select_batch(selector, (([0, 1], [before, malformed], (2, 2)),))
+
+
+@pytest.mark.integration
 @pytest.mark.ilc
 def test_ilc_provider_live_integration_skips_without_credentials() -> None:
     if not os.environ.get("TC_BEARER_TOKEN"):
         pytest.skip("missing TC_BEARER_TOKEN for live ILC integration")
     provider = ILCProvider.from_environment(ILCConfig())
-    provider.validate_program(WORKLOAD_REGISTRY["add_chain"].program)
+    provider.validate_program(WORKLOAD_REGISTRY["add_chain_v2"].program)
 
 
 def test_public_boundary_no_private_mirrors_or_wasm() -> None:

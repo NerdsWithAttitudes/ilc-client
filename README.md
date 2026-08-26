@@ -30,7 +30,7 @@ ciphertext payloads and do not expose separate exact-vs-approx client classes.
 - Client route wrapper: `ILCClient` in `src/ilc/library.py`
 - Runtime helpers: `build_local_kernel` and `wasm_install` in `src/ilc/runtime.py`
 - Executable benchmark contracts/runtime: `src/ilc/executable/`
-- Current executable benchmark measurements: `BENCHMARK_RESULTS.md`
+- Executable benchmark protocol and measurement status: `BENCHMARK_RESULTS.md`
 - Transport/auth execution: TinyChain built-ins (`tc.execute`, `tc.backend`,
   bearer-token flow in TinyChain client runtime)
 - Demonstration script: [`examples/abc.py`](examples/abc.py)
@@ -108,26 +108,20 @@ pip install -e .
 #    - actor id (e.g. ilc-ci-bot; Falcon-512 actor IDs must not contain `/`)
 #    - contents of .secrets/ilc_public_key.b64
 
-# 4) Mint short-lived local bearer tokens from the local Falcon key
-eval "$(
-  TC_FALCON512_SECRET_KEY_B64="$(cat .secrets/ilc_falcon512_secret_key.b64)" \
-  TC_ACTOR_ID="ilc-ci-bot" \
-  TC_TOKEN_HOST="/lib/applied-physics/ilc_server/0.1.0" \
-  python scripts/mint_ci_tokens.py --print-env
-)"
-
-# 5) Set runtime credentials
+# 4) Set the non-secret runtime configuration
 export TC_PUBLIC_KEY_B64="$(cat .secrets/ilc_public_key.b64)"
 export TC_ACTOR_ID="ilc-ci-bot"
 export TC_TOKEN_HOST="/lib/applied-physics/ilc_server/0.1.0"
 # optional but recommended: enforce WASM integrity at runtime
 export ILC_CLIENT_WASM_SHA256="<sha256 hex of cipher_wasm.wasm>"
 
-# 6) Verify configuration
+# 5) Verify configuration
 python examples/abc.py --dry-run
 
-# 7) Run the demonstration (requires prebuilt client WASM)
-python examples/abc.py \
+# 6) Mint short-lived scoped tokens locally and run the demonstration without
+#    printing or persisting those tokens (requires prebuilt client WASM)
+TC_FALCON512_SECRET_KEY_B64="$(cat .secrets/ilc_falcon512_secret_key.b64)" \
+python scripts/mint_ci_tokens.py --exec python examples/abc.py \
   --server https://api.tctest.net \
   --wasm-path /path/to/cipher_wasm.wasm \
   --a 7 --b 5 --c 3
@@ -139,15 +133,20 @@ Use `--json` for machine-readable output in automation.
 If `ILC_CLIENT_WASM_SHA256` is set, runtime installation enforces that hash
 before loading the WASM artifact.
 
-For GitHub CI, do not store `TC_BEARER_TOKEN` or `TC_INSTALL_BEARER_TOKEN` as
-long-lived secrets. Store the Falcon key once with
-`./scripts/configure_github_live_smoke.sh`; CI mints fresh short-lived tokens
-inside each live-smoke job.
+For GitHub CI, do not store runtime, install, or evaluator bearer tokens as
+long-lived secrets. Repository administrators provision the Falcon key through
+the organization-approved secrets-management process; CI mints fresh
+short-lived tokens inside each live-smoke job. This repository does not mutate
+GitHub repository secrets or variables.
+
+The service administrator authorizes an actor by registering its public key.
+The actor retains its private key and mints its own short-lived bearer tokens;
+the administrator does not issue per-session bearer tokens.
 
 ## TinyChain execution model
 
-- Normal mode: wrap execution with `with tc.backend(kernel, bearer_token=...):`
-  and call route methods directly.
+- Normal mode: call route methods inside
+  `with tc.backend(kernel, bearer_token=...):`.
 - Deferred mode: use `with tc.backend(..., auto_execute=False)` (or
   `mode="deferred"` where available), then call `tc.execute(opref)` explicitly.
 - No package-local HTTP transport wrappers or custom response-envelope parsers
@@ -176,9 +175,9 @@ transport. `total_time_s` remains the complete lifecycle measurement and must
 not be used as the cryptographic execution comparison when providers have
 different trust and transport boundaries.
 
-Current paired ILC/CKKS measurements and their security caveats are recorded in
-`BENCHMARK_RESULTS.md`. Do not use older local smoke receipts as reportable
-performance results.
+`BENCHMARK_RESULTS.md` defines the matched measurement protocol and reports its
+current bounded observation with an explicit claim boundary. Smoke-test output
+is not a reportable measurement.
 
 The compiler embeds each program into an `ExecutableProfile` with fixed
 input-shape and typed-operation quotas by public execution stage. Real rows are
@@ -289,7 +288,7 @@ Plaintext smoke benchmark:
 
 ```bash
 python -m ilc.executable.benchmark \
-  --workload add_chain \
+  --workload add_chain_v2 \
   --provider plaintext \
   --repeat 3 \
   --output-format json
@@ -308,14 +307,13 @@ python -m ilc.executable.benchmark \
 
 `--repeat 1` is a smoke-test setting. Use a larger repeat count for reported
 benchmark numbers so setup/runtime noise is averaged. The CKKS config uses
-SIMD packing and `scaling_technique="openfhe-auto"`; the benchmark derives a
-sufficient multiplicative-depth and slot budget from the selected workloads.
+SIMD packing and `scaling_technique="openfhe-auto"`; each fresh benchmark
+process derives a sufficient multiplicative-depth and slot budget for its one
+selected workload.
 This records OpenFHE Python 1.5.x CKKS execution using the provider's standard
 automatic scaling and level-management behavior.
 
-Generated JSON benchmark output is written to `benchmark-results/` when
-`--output-path` is used. That directory is intentionally ignored by Git; copy
-or archive reviewed result files separately when preparing paper artifacts.
+Generated JSON benchmark output is written to the requested `--output-path`.
 
 The ILC provider uses only public `ILCServer`, `ILCClient`, TinyChain
 execution, and WASM-install surfaces. Live ILC execution requires server
@@ -340,45 +338,29 @@ provider = ILCProvider.from_environment(
 )
 ```
 
-The benchmark CLI requires the same explicit experimental opt-in:
+For a reportable adapter comparison, install OpenFHE, configure the live ILC
+environment, commit the exact code to measure, and use the matched protocol.
+It creates fresh workload-specific processes, randomizes provider order, pins
+threading and CPU affinity, retains every raw sample, validates all receipts,
+and produces bootstrap confidence intervals.
 
 ```bash
 python -m ilc.executable.benchmark \
-  --workload add_chain,mul_chain,gemm_chain_small,mnist_linear_v1_b1,mnist_linear_v1_b16 \
-  --provider ilc \
-  --allow-experimental-ilc \
-  --repeat 3 \
-  --output-format json \
-  --output-path benchmark-results/ilc-offline-aes256.json
-
+  --matched --acknowledge-adapter-scope \
+  --provider ilc --provider ckks \
+  --workload add_chain_v2 \
+  --workload mul_chain \
+  --workload gemm_chain_small \
+  --workload mnist_linear_v1_b1 \
+  --workload mnist_linear_v1_b16 \
+  --process-blocks 1 --repeat 1 \
+  --matched-wall-clock-seconds 3300 \
+  --output-path benchmark-results/matched-<commit-sha>
 ```
 
-For the reportable feature comparison, install OpenFHE and configure the live
-ILC environment. Run the ILC profile separately, then run each CKKS workload in
-a fresh process. The benchmark derives graph randomness deterministically from
-the workload and repetition, so separate provider processes still receive the
-same logical graph, nonce values, and inputs. Fresh CKKS processes release each
-OpenFHE context before the next workload and isolate workload measurements.
-
-```bash
-python -m ilc.executable.benchmark \
-  --workload add_chain,mul_chain,gemm_chain_small,mnist_linear_v1_b1,mnist_linear_v1_b16 \
-  --provider ilc \
-  --allow-experimental-ilc \
-  --repeat 3 \
-  --output-format json \
-  --output-path benchmark-results/ilc-offline.json
-
-python -m ilc.executable.benchmark \
-  --workload add_chain \
-  --provider ckks \
-  --repeat 3 \
-  --output-format json \
-  --output-path benchmark-results/ckks-add-chain.json
-```
-
-Repeat the CKKS command in a new process for each remaining workload. The CLI
-rejects CKKS workloads that exceed its configured resource estimate.
+The CLI rejects dirty tracked worktrees, reused output directories, missing or
+invalid receipts, mismatched profiles/fidelity/capacity, and environment drift.
+See `BENCHMARK_RESULTS.md` for the frozen protocol and claim boundary.
 
 ILC encryption crosses the trusted-server route while CKKS encryption runs in
 the local OpenFHE process. End-to-end encryption time therefore includes ILC
