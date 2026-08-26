@@ -8,9 +8,9 @@ Maintainer reference for the public `ilc` package.
 ./scripts/bootstrap_and_test.sh
 ```
 
-This script creates `.venv`, installs TinyChain from Git, installs TinyChain's
-`rjwt-py` Falcon-512 bindings, installs `ilc` in editable mode, and runs the
-package test suite with `pytest`.
+This script creates `.venv`, installs TinyChain from Git, installs `ilc` and its
+required pinned Falcon-512 `rjwt-py` binding, and runs the package test suite
+with `pytest`.
 
 ## Baseline checks
 
@@ -96,8 +96,7 @@ export ILC_CLIENT_WASM_SHA256="$(sha256sum /absolute/path/to/cipher_wasm.wasm | 
 Runtime requirements for local WASM check:
 - Rust toolchain (`cargo`) available
 - `maturin` (installed automatically by `scripts/install_tinychain_local.sh`)
-- TinyChain `rjwt-py` installed from
-  `https://github.com/TinyChain-Inc/rjwt.git#subdirectory=rjwt-py`
+- the required pinned Falcon-512 `rjwt-py` dependency installed by this package
 - network access to clone TinyChain public repos:
   - `https://github.com/TinyChain-Inc/client.git`
   - `https://github.com/TinyChain-Inc/tc-server.git`

@@ -212,12 +212,17 @@ class ContractTests(unittest.TestCase):
         scripts = self._repo_root() / "scripts"
         bootstrap = (scripts / "bootstrap_and_test.sh").read_text(encoding="utf-8")
         revisions = (scripts / "tinychain_revisions.sh").read_text(encoding="utf-8")
+        project = (self._repo_root() / "pyproject.toml").read_text(encoding="utf-8")
 
         self.assertIn('source "$ROOT/scripts/tinychain_revisions.sh"', bootstrap)
         self.assertIn('pip" install "$TINYCHAIN_PY_SPEC"', bootstrap)
-        self.assertIn('pip" install "$RJWT_PY_SPEC"', bootstrap)
+        self.assertIn('pip" install -e .', bootstrap)
         self.assertIn("client.git@${TINYCHAIN_CLIENT_REV}", revisions)
         self.assertIn("rjwt.git@${RJWT_REV}", revisions)
+        self.assertIn(
+            "rjwt.git@6b5874009184b8e949f8149c644a379c526fc896#subdirectory=rjwt-py",
+            project,
+        )
 
     def test_ci_mints_bearer_tokens_at_runtime(self) -> None:
         root = self._repo_root()
@@ -353,7 +358,7 @@ class ContractTests(unittest.TestCase):
             encoding="utf-8"
         )
         self.assertIn('getattr(rjwt.Actor, "new_falcon512")', script)
-        self.assertIn("rjwt-py @ git+https://github.com/TinyChain-Inc/rjwt.git", script)
+        self.assertIn("required dependencies with: pip install -e .", script)
 
     def test_live_preflight_rejects_common_auth_misconfiguration(self) -> None:
         script = (self._repo_root() / "scripts" / "ci_preflight.sh").read_text(

@@ -34,8 +34,7 @@ getattr(rjwt.Actor, "new_falcon512")
 PY
 then
   echo "error: TinyChain rjwt-py with Falcon-512 support is required" >&2
-  echo "install it with:" >&2
-  echo '  pip install "rjwt-py @ git+https://github.com/TinyChain-Inc/rjwt.git#subdirectory=rjwt-py"' >&2
+  echo "install this package and its required dependencies with: pip install -e ." >&2
   exit 1
 fi
 

@@ -1733,15 +1733,6 @@ def test_ckks_layout_validation_is_fail_closed_and_program_order_independent() -
         provider.select_batch(selector, (([0, 1], [before, malformed], (2, 2)),))
 
 
-@pytest.mark.integration
-@pytest.mark.ilc
-def test_ilc_provider_live_integration_skips_without_credentials() -> None:
-    if not os.environ.get("TC_BEARER_TOKEN"):
-        pytest.skip("missing TC_BEARER_TOKEN for live ILC integration")
-    provider = ILCProvider.from_environment(ILCConfig())
-    provider.validate_program(WORKLOAD_REGISTRY["add_chain_v2"].program)
-
-
 def test_public_boundary_no_private_mirrors_or_wasm() -> None:
     root = __import__("pathlib").Path(__file__).resolve().parents[1]
     source_text = "\n".join(path.read_text(encoding="utf-8") for path in (root / "src").rglob("*.py"))

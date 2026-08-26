@@ -90,9 +90,11 @@ These are exposed from `ilc.config` and can be overridden.
 
 ```bash
 pip install "tinychain @ git+https://github.com/TinyChain-Inc/client.git#subdirectory=py"
-pip install "rjwt-py @ git+https://github.com/TinyChain-Inc/rjwt.git#subdirectory=rjwt-py"
 pip install -e .
 ```
+
+The package metadata installs the required pinned Falcon-512 `rjwt-py`
+binding; authentication support is not an optional extra.
 
 ## Reproducible run (`a + b - c`)
 
