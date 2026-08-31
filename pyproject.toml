@@ -11,11 +11,12 @@ license = "Apache-2.0"
 requires-python = ">=3.10"
 dependencies = [
   "tinychain>=0.17.0,<0.18",
+  "rjwt-py @ git+https://github.com/TinyChain-Inc/rjwt.git@6b5874009184b8e949f8149c644a379c526fc896#subdirectory=rjwt-py",
 ]
 
 [project.optional-dependencies]
 ckks = [
-  "openfhe",
+  "openfhe>=1.5,<1.6",
 ]
 
 [tool.setuptools]
@@ -30,6 +31,5 @@ where = ["src"]
 [tool.pytest.ini_options]
 markers = [
   "ckks: optional CKKS/OpenFHE integration tests",
-  "ilc: optional live ILC integration tests",
   "integration: integration tests requiring external local/runtime dependencies",
 ]

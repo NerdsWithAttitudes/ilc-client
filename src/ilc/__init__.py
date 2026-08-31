@@ -24,6 +24,7 @@ from .config import (
 from .example_ops import AbcEvaluation, evaluate_abc
 from .library import (
     ILCClient,
+    ILCMode,
     ILCServer,
 )
 from .runtime import backend_context, build_local_kernel, execute_route, wasm_install
@@ -52,6 +53,7 @@ __all__ = [
     "server_library_root",
     "AbcEvaluation",
     "ILCClient",
+    "ILCMode",
     "ILCServer",
     "backend_context",
     "build_local_kernel",

@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any, TypeVar
 
 from ..errors import ProviderCompatibilityError, SessionCompatibilityError, ShapeMismatchError
+from ..program import gemm_output_shape
 from ..tensors import PlainTensor
 
 _T = TypeVar("_T")
@@ -58,12 +59,6 @@ def validate_pair(
     return left, right
 
 
-def gemm_shape(lhs_shape: tuple[int, ...], rhs_shape: tuple[int, ...]) -> tuple[int, int, int]:
-    if len(lhs_shape) != 2 or len(rhs_shape) != 2 or lhs_shape[1] != rhs_shape[0]:
-        raise ShapeMismatchError(f"gemm requires (m,k) @ (k,n), got {lhs_shape} @ {rhs_shape}")
-    return lhs_shape[0], lhs_shape[1], rhs_shape[1]
-
-
 def elementwise_plain(
     lhs: PlainTensor,
     rhs: PlainTensor,
@@ -81,13 +76,26 @@ def elementwise_plain(
 
 
 def gemm_plain(lhs: PlainTensor, rhs: PlainTensor) -> PlainTensor:
-    m, k, n = gemm_shape(lhs.shape, rhs.shape)
-    return PlainTensor(
-        values=tuple(
-            sum(lhs.values[row * k + idx] * rhs.values[idx * n + col] for idx in range(k))
+    output_shape = gemm_output_shape(lhs.shape, rhs.shape)
+    if output_shape is None:
+        raise ShapeMismatchError(f"gemm shape mismatch: {lhs.shape} @ {rhs.shape}")
+    lhs_batch, m, k = (1, lhs.shape[0], lhs.shape[1]) if len(lhs.shape) == 2 else lhs.shape
+    rhs_batch, _, n = (1, rhs.shape[0], rhs.shape[1]) if len(rhs.shape) == 2 else rhs.shape
+    batch = max(lhs_batch, rhs_batch)
+    values = []
+    for batch_index in range(batch):
+        lhs_offset = (0 if lhs_batch == 1 else batch_index) * m * k
+        rhs_offset = (0 if rhs_batch == 1 else batch_index) * k * n
+        values.extend(
+            sum(
+                lhs.values[lhs_offset + row * k + idx]
+                * rhs.values[rhs_offset + idx * n + col]
+                for idx in range(k)
+            )
             for row in range(m)
             for col in range(n)
-        ),
-        shape=(m, n),
+        )
+    return PlainTensor(
+        values=tuple(values),
+        shape=output_shape,
     )
-

@@ -34,8 +34,7 @@ getattr(rjwt.Actor, "new_falcon512")
 PY
 then
   echo "error: TinyChain rjwt-py with Falcon-512 support is required" >&2
-  echo "install it with:" >&2
-  echo '  pip install "rjwt-py @ git+https://github.com/TinyChain-Inc/rjwt.git#subdirectory=rjwt-py"' >&2
+  echo "install this package and its required dependencies with: pip install -e ." >&2
   exit 1
 fi
 
@@ -75,17 +74,18 @@ Generated Falcon-512 keypair:
 Required configuration:
   1) Send the public key value (from ${PUBLIC_B64}) to ${ADMIN_EMAIL}
      so the service verifier trusts this actor.
-  2) For GitHub CI, run:
-     ./scripts/configure_github_live_smoke.sh
-     CI will mint short-lived Falcon-512 bearer tokens at job runtime.
-  3) For local runs, mint short-lived tokens with:
+  2) For GitHub CI, provide the public key to the repository administrator.
+     Repository secret and variable provisioning is intentionally outside this
+     public client repository. CI mints short-lived Falcon-512 bearer tokens at
+     job runtime after configuration.
+  3) For local runs, mint short-lived, scoped tokens and execute the client
+     without printing or persisting those tokens:
      TC_FALCON512_SECRET_KEY_B64="\$(cat ${SECRET_B64})" \\
-     TC_ACTOR_ID="${ACTOR_ID}" \\
-     TC_TOKEN_HOST="${SERVER_LIB}" \\
-     python scripts/mint_ci_tokens.py --print-env
+     python scripts/mint_ci_tokens.py --exec <client command and arguments>
   4) Set runtime environment variables:
      export ${ENV_TC_ACTOR_ID}="${ACTOR_ID}"
      export ${ENV_TC_PUBLIC_KEY_B64}="\$(cat ${PUBLIC_B64})"
      export TC_TOKEN_HOST="${SERVER_LIB}"
-     # plus the TC_BEARER_TOKEN and TC_INSTALL_BEARER_TOKEN exports printed above
+     # the --exec wrapper supplies runtime, install, and evaluator tokens only
+     # to the client process
 EOF

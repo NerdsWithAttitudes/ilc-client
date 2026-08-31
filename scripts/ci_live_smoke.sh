@@ -3,6 +3,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
+source "$ROOT/scripts/tinychain_revisions.sh"
 
 VENV_DIR="${VENV_DIR:-.venv}"
 SERVER="${ILC_INTEGRATION_SERVER:-}"
@@ -39,24 +40,36 @@ if [[ -z "$WASM_SHA256" ]]; then
   exit 1
 fi
 
-mkdir -p artifacts
 WASM_PATH="${ILC_WASM_PATH:-$ROOT/artifacts/cipher_wasm.wasm}"
+mkdir -p "$(dirname "$WASM_PATH")"
+DOWNLOADED_WASM=""
+cleanup_download() {
+  if [[ -n "$DOWNLOADED_WASM" && -f "$DOWNLOADED_WASM" ]]; then
+    rm -f -- "$DOWNLOADED_WASM"
+  fi
+}
+trap cleanup_download EXIT
 
 if [[ ! -f "$WASM_PATH" ]]; then
+  DOWNLOADED_WASM="$(mktemp "${WASM_PATH}.download.XXXXXX")"
   if [[ -n "${ILC_CLIENT_WASM_B64:-}" ]]; then
-    printf '%s' "$ILC_CLIENT_WASM_B64" | base64 -d > "$WASM_PATH"
+    printf '%s' "$ILC_CLIENT_WASM_B64" | base64 -d > "$DOWNLOADED_WASM"
   elif [[ -n "${ILC_CLIENT_WASM_URL:-}" ]]; then
-    curl -fsSL "$ILC_CLIENT_WASM_URL" -o "$WASM_PATH"
+    curl --fail --silent --show-error --location \
+      --proto '=https' --proto-redir '=https' --max-redirs 3 \
+      "$ILC_CLIENT_WASM_URL" -o "$DOWNLOADED_WASM"
   else
     echo "error: provide ILC_WASM_PATH or one of ILC_CLIENT_WASM_B64 / ILC_CLIENT_WASM_URL" >&2
     exit 1
   fi
 fi
 
+VERIFY_PATH="${DOWNLOADED_WASM:-$WASM_PATH}"
+
 if command -v sha256sum >/dev/null 2>&1; then
-  ACTUAL_SHA256="$(sha256sum "$WASM_PATH" | awk '{print tolower($1)}')"
+  ACTUAL_SHA256="$(sha256sum "$VERIFY_PATH" | awk '{print tolower($1)}')"
 elif command -v shasum >/dev/null 2>&1; then
-  ACTUAL_SHA256="$(shasum -a 256 "$WASM_PATH" | awk '{print tolower($1)}')"
+  ACTUAL_SHA256="$(shasum -a 256 "$VERIFY_PATH" | awk '{print tolower($1)}')"
 else
   echo "error: need sha256sum or shasum to verify wasm integrity" >&2
   exit 1
@@ -70,10 +83,20 @@ if [[ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]]; then
   exit 1
 fi
 
+if [[ -n "$DOWNLOADED_WASM" ]]; then
+  chmod 600 "$DOWNLOADED_WASM"
+  if ! ln -- "$DOWNLOADED_WASM" "$WASM_PATH"; then
+    echo "error: refusing to replace an evaluator artifact created during verification" >&2
+    exit 1
+  fi
+  rm -f -- "$DOWNLOADED_WASM"
+  DOWNLOADED_WASM=""
+fi
+
 if [[ ! -x "$VENV_DIR/bin/python" ]]; then
   python3 -m venv "$VENV_DIR"
   "$VENV_DIR/bin/python" -m pip install --upgrade pip
-  "$VENV_DIR/bin/pip" install "tinychain @ git+https://github.com/TinyChain-Inc/client.git#subdirectory=py"
+  "$VENV_DIR/bin/pip" install "$TINYCHAIN_PY_SPEC"
   "$VENV_DIR/bin/pip" install -e .
 fi
 
@@ -85,6 +108,12 @@ export TC_PUBLIC_KEY_B64="$PUBKEY"
 export TC_TOKEN_HOST="$TOKEN_HOST"
 export ILC_INTEGRATION_SERVER="$SERVER"
 export ILC_WASM_PATH="$WASM_PATH"
+
+if [[ -z "${ILC_LOCAL_DATA_DIR:-}" ]]; then
+  ILC_LOCAL_DATA_DIR="$(mktemp -d)"
+  trap 'rm -rf "$ILC_LOCAL_DATA_DIR"' EXIT
+fi
+export ILC_LOCAL_DATA_DIR
 
 "$VENV_DIR/bin/python" examples/abc.py \
   --server "$SERVER" \

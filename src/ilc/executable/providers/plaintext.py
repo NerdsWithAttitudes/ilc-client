@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from uuid import uuid4
 
 from ..errors import ProgramValidationError
+from ..encoding import ProgramEncoding, validate_program_encoding
 from ..program import PlainProgram, ProgramOp
 from ..session import BasicSession, compute_fingerprint
 from ..tensors import PlainTensor
@@ -25,6 +26,10 @@ class PlaintextEncryptedTensor:
 class PlaintextEncryptedProgram:
     session_id: str
     program_id: str
+    input_ids: tuple[str, ...]
+    output_ids: tuple[str, ...]
+    input_shapes: tuple[tuple[int, ...], ...]
+    output_shapes: tuple[tuple[int, ...], ...]
     _program: PlainProgram = field(repr=False)
     provider_id: str = field(default="plaintext", init=False)
     representation_type: str = field(default="plaintext_program_handle_v1", init=False)
@@ -56,8 +61,23 @@ class PlaintextProvider:
     def relative_tolerance(self) -> float:
         return 0.0
 
+    @property
+    def benchmark_metadata(self) -> Mapping[str, object]:
+        return {
+            "provider": "plaintext",
+            "security_status": "reference only",
+            "encryption_boundary": "in-process identity",
+            "operation_count_scope": "logical plaintext node dispatches only",
+        }
+
     def validate_program(self, program: PlainProgram) -> None:
         program.revalidate()
+
+    def interpreter_operation_count(self, encoding: ProgramEncoding) -> Mapping[str, int]:
+        return {"logical_node_dispatches": encoding.real_node_count}
+
+    def evaluator_view(self) -> "PlaintextProvider":
+        return self
 
     def encrypt_tensor(self, tensor: PlainTensor) -> PlaintextEncryptedTensor:
         return PlaintextEncryptedTensor(
@@ -71,12 +91,27 @@ class PlaintextProvider:
         program: PlainProgram,
         *,
         assume_validated: bool = False,
+        encoding: ProgramEncoding | None = None,
     ) -> PlaintextEncryptedProgram:
         if not assume_validated:
             self.validate_program(program)
+        if encoding is not None:
+            validate_program_encoding(encoding)
+            if encoding.program_id != program.id:
+                raise ProgramValidationError("compiled program id mismatch")
         return PlaintextEncryptedProgram(
             session_id=self._session.session_id,
             program_id=program.id,
+            input_ids=program.input_ids,
+            output_ids=program.output_ids,
+            input_shapes=tuple(
+                next(node.output_shape for node in program.nodes if node.id == input_id)
+                for input_id in program.input_ids
+            ),
+            output_shapes=tuple(
+                next(node.output_shape for node in program.nodes if node.id == output_id)
+                for output_id in program.output_ids
+            ),
             _program=program,
         )
 
@@ -107,6 +142,8 @@ class PlaintextProvider:
                 result = self.mul(lhs, rhs)
             elif node.op == ProgramOp.GEMM:
                 result = self.gemm(lhs, rhs)
+            elif node.op == ProgramOp.SELECT:
+                result = lhs if node.attrs["branch"] else rhs
             else:
                 raise ProgramValidationError(f"unsupported operation {node.op!r}")
             if result.shape != node.output_shape:
@@ -127,7 +164,13 @@ class PlaintextProvider:
         left, right = self._validate_pair(lhs, rhs, "mul", same_shape=True)
         return self.encrypt_tensor(elementwise_plain(left._plain, right._plain, "mul"))
 
-    def gemm(self, lhs: PlaintextEncryptedTensor, rhs: PlaintextEncryptedTensor) -> PlaintextEncryptedTensor:
+    def gemm(
+        self,
+        lhs: PlaintextEncryptedTensor,
+        rhs: PlaintextEncryptedTensor,
+        *,
+        recursive: bool = True,
+    ) -> PlaintextEncryptedTensor:
         left, right = self._validate_pair(lhs, rhs, "gemm", same_shape=False)
         return self.encrypt_tensor(gemm_plain(left._plain, right._plain))
 

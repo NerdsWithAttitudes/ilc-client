@@ -3,6 +3,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
+source "$ROOT/scripts/tinychain_revisions.sh"
 
 PYTHON_BIN="${PYTHON_BIN:-python3}"
 VENV_DIR="${VENV_DIR:-.venv}"
@@ -11,13 +12,10 @@ VENV_DIR="${VENV_DIR:-.venv}"
 "$VENV_DIR/bin/python" -m pip install --upgrade pip
 
 # Install TinyChain client directly from GitHub.
-"$VENV_DIR/bin/pip" install "tinychain @ git+https://github.com/TinyChain-Inc/client.git#subdirectory=py"
+"$VENV_DIR/bin/pip" install "$TINYCHAIN_PY_SPEC"
 
-# Install TinyChain's Python RJWT bindings. The PyPI `rjwt` package can be older
-# and may not expose Falcon-512 key generation.
-"$VENV_DIR/bin/pip" install "rjwt-py @ git+https://github.com/TinyChain-Inc/rjwt.git#subdirectory=rjwt-py"
-
-# Install this package in editable mode.
+# Install this package and all required dependencies in editable mode. Its
+# package metadata pins the Falcon-enabled rjwt-py binding.
 "$VENV_DIR/bin/pip" install -e .
 
 # Test runner used by this repo.

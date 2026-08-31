@@ -30,6 +30,7 @@ ciphertext payloads and do not expose separate exact-vs-approx client classes.
 - Client route wrapper: `ILCClient` in `src/ilc/library.py`
 - Runtime helpers: `build_local_kernel` and `wasm_install` in `src/ilc/runtime.py`
 - Executable benchmark contracts/runtime: `src/ilc/executable/`
+- Executable benchmark protocol and measurement status: `BENCHMARK_RESULTS.md`
 - Transport/auth execution: TinyChain built-ins (`tc.execute`, `tc.backend`,
   bearer-token flow in TinyChain client runtime)
 - Demonstration script: [`examples/abc.py`](examples/abc.py)
@@ -47,86 +48,32 @@ ciphertext payloads and do not expose separate exact-vs-approx client classes.
 The public API keeps one server wrapper and one client wrapper:
 
 - `ILCServer`: `setup`, `encrypt`, `decrypt`
-- `ILCClient`: `add`, `mul`, `gemm`
+- `ILCClient`: `add`, `mul`, `gemm`, plus evaluator-internal `select_batch`
 
-`ILCServer.setup` returns a public representative context. `encrypt` and
-`decrypt` take that `public_context` explicitly; callers do not provide a
-secret metric. `ILCClient` evaluator ops consume ciphertext-domain payloads
-and the same public context for representative operations.
+Construct each wrapper with one immutable `ILCMode`; callers never select a
+route or mode per operation. `ILCServer.setup` returns the configured context.
+`encrypt` and `decrypt` take that context explicitly. `ILCClient` evaluator ops
+consume opaque ciphertext payloads and the same public context. The standard
+mode is the default; offline mode is experimental and requires explicit opt-in
+at setup.
 
 ### Operation Dependency Matrix
 
-- `setup`: server-side; derives metric/chart state from public parameters and
-  server-held secret state.
-- `encrypt`: server-side; requires `public_context`, shaped plaintext payload,
+- `setup`: server-side; creates the public encryption context from deployment
+  configuration and server-held secret state.
+- `encrypt`: server-side; requires the configured context, shaped plaintext payload,
   and optional budget.
-- `decrypt`: server-side; requires `public_context`, ciphertext, and opaque
+- `decrypt`: server-side; requires the configured context, ciphertext, and any opaque
   ciphertext handle.
-- `add`: local evaluator-side; requires `public_context` and representative
-  ciphertexts.
-- `mul`: local evaluator-side; requires `public_context`, representative
-  ciphertexts, and a planned witness for currently deployed ILC routes.
-- `gemm`: local evaluator-side; requires `public_context`, representative
-  ciphertexts, and a planned witness for currently deployed ILC routes.
+- `add`: local evaluator-side; requires context and ciphertexts.
+- `mul`: local evaluator-side; requires context, ciphertexts, and any
+  evaluation data returned by the configured service.
+- `gemm`: local evaluator-side; requires context, ciphertexts, and any
+  evaluation data returned by the configured service.
 
-Canonical public route methods use the `/chart/...` route family:
-
-- server: `/chart/setup`, `/chart/encrypt`, `/chart/decrypt`, `/chart/record_eval`
-- client: `/chart/add`, `/chart/exact/mul`, `/chart/exact/gemm`,
-  `/chart/approx/mul`, `/chart/approx/gemm`
-
-### Reviewer Walkthrough
-
-```python
-import tinychain as tc
-from ilc import ILCServer, ILCClient
-
-server = ILCServer()
-client = ILCClient()
-
-# 1) Setup (secret-side)
-setup_op = server.setup(
-    params={"moduli": [65521, 65537, 65543], "params_id": [9] * 16},
-    payload_dims=2,
-    nonce_dims=2,
-)
-# In a real run, execute setup_op with tinychain:
-# setup_response = tc.execute(setup_op)
-# public_context = setup_response["body"]["RepresentativeSetup"]["public_context"]
-# (framework already decodes the response body into Python values)
-setup_response = {
-    "body": {"RepresentativeSetup": {"public_context": {"context_id": [0] * 16}}},
-}
-public_context = setup_response["body"]["RepresentativeSetup"]["public_context"]
-
-# In a real run, open a backend context first. Route methods execute directly
-# in eager mode and return Python-decoded responses.
-with backend_context(kernel, bearer_token=token):
-    setup_response = server.setup(
-        params={"moduli": [65521, 65537, 65543], "params_id": [9] * 16},
-        payload_dims=2,
-        nonce_dims=2,
-    )
-    public_context = setup_response["body"]["RepresentativeSetup"]["public_context"]
-    ciphertext = server.encrypt(
-        public_context=public_context,
-        payload=[7, 5],
-        shape=[2],
-        budget_log2=20,
-    )
-    sum_result = client.add(
-        public_context=public_context,
-        lhs_ciphertext=ciphertext["body"]["RepresentativeEncrypt"]["ciphertext"],
-        rhs_ciphertext=ciphertext["body"]["RepresentativeEncrypt"]["ciphertext"],
-    )
-
-# Outside a backend context, the same calls return deferred route references.
-sum_op = client.add(
-    public_context=public_context,
-    lhs_ciphertext={"limbs": [[1, 2]], "shape": [2]},
-    rhs_ciphertext={"limbs": [[3, 4]], "shape": [2]},
-)
-```
+Deployment-specific setup parameters and ciphertext bodies are opaque to this
+package. Applications obtain them from the configured service and pass them
+back through the typed public wrappers without inspecting their representation.
 
 ## Default configuration constants
 
@@ -139,22 +86,15 @@ sum_op = client.add(
 
 These are exposed from `ilc.config` and can be overridden.
 
-## Terms
-
-- `metric`: the encrypted-coordinate basis parameters used by ILC operations
-- `payload`: plaintext vector before encryption (for scalar demos, value is in slot 0)
-- `nonce`: extra random dimensions mixed into encryption for privacy hardening
-- `payload_dims` / `nonce_dims`: how many payload and nonce slots are embedded in each ciphertext
-
-The public client request contract does not include any `blind` parameter.
-
 ## Installation
 
 ```bash
 pip install "tinychain @ git+https://github.com/TinyChain-Inc/client.git#subdirectory=py"
-pip install "rjwt-py @ git+https://github.com/TinyChain-Inc/rjwt.git#subdirectory=rjwt-py"
 pip install -e .
 ```
+
+The package metadata installs the required pinned Falcon-512 `rjwt-py`
+binding; authentication support is not an optional extra.
 
 ## Reproducible run (`a + b - c`)
 
@@ -170,26 +110,20 @@ pip install -e .
 #    - actor id (e.g. ilc-ci-bot; Falcon-512 actor IDs must not contain `/`)
 #    - contents of .secrets/ilc_public_key.b64
 
-# 4) Mint short-lived local bearer tokens from the local Falcon key
-eval "$(
-  TC_FALCON512_SECRET_KEY_B64="$(cat .secrets/ilc_falcon512_secret_key.b64)" \
-  TC_ACTOR_ID="ilc-ci-bot" \
-  TC_TOKEN_HOST="/lib/applied-physics/ilc_server/0.1.0" \
-  python scripts/mint_ci_tokens.py --print-env
-)"
-
-# 5) Set runtime credentials
+# 4) Set the non-secret runtime configuration
 export TC_PUBLIC_KEY_B64="$(cat .secrets/ilc_public_key.b64)"
 export TC_ACTOR_ID="ilc-ci-bot"
 export TC_TOKEN_HOST="/lib/applied-physics/ilc_server/0.1.0"
 # optional but recommended: enforce WASM integrity at runtime
 export ILC_CLIENT_WASM_SHA256="<sha256 hex of cipher_wasm.wasm>"
 
-# 6) Verify configuration
+# 5) Verify configuration
 python examples/abc.py --dry-run
 
-# 7) Run the demonstration (requires prebuilt client WASM)
-python examples/abc.py \
+# 6) Mint short-lived scoped tokens locally and run the demonstration without
+#    printing or persisting those tokens (requires prebuilt client WASM)
+TC_FALCON512_SECRET_KEY_B64="$(cat .secrets/ilc_falcon512_secret_key.b64)" \
+python scripts/mint_ci_tokens.py --exec python examples/abc.py \
   --server https://api.tctest.net \
   --wasm-path /path/to/cipher_wasm.wasm \
   --a 7 --b 5 --c 3
@@ -201,15 +135,20 @@ Use `--json` for machine-readable output in automation.
 If `ILC_CLIENT_WASM_SHA256` is set, runtime installation enforces that hash
 before loading the WASM artifact.
 
-For GitHub CI, do not store `TC_BEARER_TOKEN` or `TC_INSTALL_BEARER_TOKEN` as
-long-lived secrets. Store the Falcon key once with
-`./scripts/configure_github_live_smoke.sh`; CI mints fresh short-lived tokens
-inside each live-smoke job.
+For GitHub CI, do not store runtime, install, or evaluator bearer tokens as
+long-lived secrets. Repository administrators provision the Falcon key through
+the organization-approved secrets-management process; CI mints fresh
+short-lived tokens inside each live-smoke job. This repository does not mutate
+GitHub repository secrets or variables.
+
+The service administrator authorizes an actor by registering its public key.
+The actor retains its private key and mints its own short-lived bearer tokens;
+the administrator does not issue per-session bearer tokens.
 
 ## TinyChain execution model
 
-- Normal mode: wrap execution with `with tc.backend(kernel, bearer_token=...):`
-  and call route methods directly.
+- Normal mode: call route methods inside
+  `with tc.backend(kernel, bearer_token=...):`.
 - Deferred mode: use `with tc.backend(..., auto_execute=False)` (or
   `mode="deferred"` where available), then call `tc.execute(opref)` explicitly.
 - No package-local HTTP transport wrappers or custom response-envelope parsers
@@ -220,7 +159,9 @@ inside each live-smoke job.
 ## Executable encryption benchmark
 
 The executable benchmark compares provider-neutral encrypted execution across
-deterministic workloads. It times:
+deterministic workloads. Its evaluator threat model, declared leakage,
+incidence-privacy game, and testable noninterference obligations are specified
+in [`EXECUTABLE_SECURITY_MODEL.md`](EXECUTABLE_SECURITY_MODEL.md). It times:
 
 ```text
 input encryption + program encryption
@@ -229,57 +170,115 @@ input encryption + program encryption
 -> tolerance validation against plaintext reference
 ```
 
-V1 carries a provider-owned encrypted-program artifact and times its creation.
-For CKKS, `encrypt_program` deterministically encodes the executable graph as
-opcode, adjacency, operand-selector, input-selector, and output-selector
-tensors, then encrypts those tensors in the same CKKS session as the input
-data. CKKS execution remains fully client-local and uses a provider-owned
-`execute_program` path. The CKKS executor uses only the encrypted graph tensors,
-encrypted inputs, and public shape/input/output metadata; it does not inspect
-the plaintext graph's opcodes or edges during execution. The current
-correctness-first scalar CKKS path is intentionally small and expensive because
-encrypted selector application consumes multiplicative depth.
+Provider comparisons use `comparison_time_s`, defined as client-local
+encrypted-program execution only. It is identical to `execution_time_s` and
+excludes setup, compilation, trusted encryption/decryption, and protocol
+transport. `total_time_s` remains the complete lifecycle measurement and must
+not be used as the cryptographic execution comparison when providers have
+different trust and transport boundaries.
 
-Known executable-program metadata leakage in V1 is explicit: node count,
-topological position, per-node tensor shape, input IDs, output IDs, and tensor
-dimensions are public so the executor can allocate and combine ciphertext
-tensors. Opcodes and graph edges are represented by encrypted tensors. The
-encrypted adjacency matrix is load-bearing in CKKS execution: operand selector
-weights are gated by the encrypted adjacency entries for the candidate edges.
+`BENCHMARK_RESULTS.md` defines the matched measurement protocol and reports its
+current bounded observation with an explicit claim boundary. Smoke-test output
+is not a reportable measurement.
 
-The client standardizes this representation as `EncryptedGraphProgram[T]`.
-CKKS uses `EncryptedGraphProgram[CKKSEncryptedTensor]`; the planned ILC upgrade
-will use `EncryptedGraphProgram[ILCEncryptedTensor]` with the same client-side
-`ProgramEncoding`, metadata validation, and runtime dispatch contract.
+The compiler embeds each program into an `ExecutableProfile` with fixed
+input-shape and typed-operation quotas by public execution stage. Real rows are
+placed into profile slots and all unused slots become nonce rows. It randomizes
+row order within each stage and encodes the augmented graph in an `(M, 2M)`
+adjacency `Tensor`, with left and right operand halves. Opcodes, operand type
+signatures, stages, and tensor shapes remain public because the runtime needs
+them for typed dispatch. Adjacency, including conditional branch choices, and input/output incidence are encrypted
+with each provider's ordinary tensor-encryption API. No evaluator artifact
+retains their plaintext values or aggregate real/nonce counts.
+
+Profiles used for cross-program confidentiality must be chosen independently of
+the protected program. The benchmark's automatically derived profile is a
+performance convenience and does not hide that workload's operation histogram.
+
+CKKS and experimental offline ILC consume the same logical compiled nonce
+graph, but each provider uses its native ciphertext representation. For each
+public row, the shared interpreter homomorphically selects operands from all
+earlier shape-compatible rows using encrypted adjacency entries, dispatches the
+public opcode, and uses encrypted output incidence to recover the requested
+outputs. Rows at the same public dependency stage batch their encrypted
+selections into one provider invocation; `SELECT` scans both adjacency halves as
+one selection and performs no additional ciphertext arithmetic. Execution
+remains entirely client-local. The current dense traversal is quadratic in
+augmented node count; a future sparse `Tensor` layout can change storage and
+selection cost without changing the compiler or executor API.
+
+Conditional control flow uses a public `SELECT` opcode whose chosen dependency
+is encoded directly in encrypted adjacency. Exactly one edge is active across
+the row's two candidate halves. Both candidate subgraphs execute on the fixed
+public schedule; encrypted incidence chooses the logical result. Nonce `SELECT`
+rows receive random active edges, so their logical behavior is unrelated to the
+protected program while remaining shape-valid. This hides static program branch
+choices without an observable data-dependent physical jump. Runtime-data
+predicates are not part of the current contract.
 
 Reviewer model:
 
 ```text
 PlainProgram
 -> ProgramEncoding tensors
-   - opcode
-   - adjacency
-   - lhs_selector / rhs_selector
-   - input_selector / output_selector
--> EncryptedGraphProgram[T]
+   - public opcode/type/level schedule
+   - plaintext adjacency, including branch incidence, and I/O incidence, visible only before encryption
+-> provider-native encrypted program artifact
+   - encrypted adjacency, input-selector, and output-selector Tensors
+   - no plaintext edge or route copy
 -> provider.execute_program(encrypted_program, encrypted_inputs)
 -> encrypted outputs
 -> decrypt and validate
 ```
 
-The executor may use public tensor shapes, input IDs, and output IDs to allocate
-and route tensors. It must not inspect plaintext opcodes or plaintext graph
-edges. Encrypted selectors choose candidate dataflow terms homomorphically.
+Neither artifact labels rows as real or nonce or reports aggregate real/nonce
+counts. Both benchmarks deliberately leak the execution-profile identifier,
+augmented size/order, typed opcode/shape schedule, public stages, and external
+port identifiers. They do not expose graph edges, row-to-input routes, or
+row-to-output routes. Fixed-profile nonce augmentation provides structural
+obfuscation under this leakage model; it is not presented as a general
+private-function-evaluation proof.
+
+This benchmark targets confidentiality under an actively controlled evaluator,
+not execution integrity. The device owner may modify public opcodes and
+homomorphic ciphertexts, but receives no decryption, validity decision, or
+plaintext-result feedback. Under the selected provider's ciphertext-security
+assumption, such manipulation is adversarial post-processing and must not reveal
+hidden incidence or plaintext values beyond the declared public profile. It may
+still corrupt the result or prevent completion.
+
+Execution is dispatched through an evaluator-only provider view. The CKKS view
+contains no secret key or decrypt API. The ILC view contains no server object,
+decrypt context, or server bearer token and requires a separately scoped local
+`TC_EVALUATOR_BEARER_TOKEN`. This credential must authorize only the local
+installed evaluator library, not hosted encryption or decryption routes; the
+TinyChain local kernel verifies its Falcon-512 signature and route claims.
+
+The benchmark orchestrator still holds the owner provider in order to encrypt
+inputs and validate decrypted outputs. A deployment claiming protection from a
+physically controlled evaluator must provision only the evaluator view on that
+device; benchmark-process co-location is not that deployment boundary.
 
 | Provider | Program tensors encrypted? | Executor sees plaintext graph? | Status |
 | --- | --- | --- | --- |
-| `ckks` | Yes | No | Implemented scalar-packed baseline |
-| `ilc` | Yes | No | Graph encryption implemented; execution fail-closed pending local selector scaling |
+| `ckks` | Adjacency, I/O incidence, and packed data | Public opcode/type/level schedule | CKKS-native SIMD baseline |
+| `ilc` | Adjacency, I/O incidence, and encrypted data | Public opcode/type/level schedule | Experimental offline mode; no IND-CPA claim |
 | `plaintext` | No | Yes | Reference baseline only |
 
-For ILC, the server boundary remains setup plus shaped `/chart/encrypt` and
-`/chart/decrypt`. Program encoding and executable-graph evaluation are client
-responsibilities.
+### CKKS GEMM adapter
+
+The CKKS provider's GEMM implementation is provider-specific benchmark code,
+not part of the shared executable-graph format or the ILC evaluator. OpenFHE
+provides the underlying CKKS operations, including encrypted multiplication,
+rotation, inner product, and key switching, but not one operation matching this
+client's general packed rank-2/rank-3 tensor `gemm` contract. The adapter in
+`src/ilc/executable/providers/ckks.py` therefore owns CKKS packing, batched shape
+handling, inner-product reduction, and output-slot placement. The ILC provider
+implements the same public `gemm` contract through its local evaluator WASM.
+
+For ILC, the trusted server performs setup plus shaped encryption
+and decryption. Program encoding is client-side, and encrypted-graph execution
+uses only local WASM routes. No server request occurs during `execute_program`.
 
 TFHE is intentionally not included in the executable-encryption benchmark
 surface. Its bit-level ciphertext model is a poor fit for this quantitative
@@ -291,7 +290,7 @@ Plaintext smoke benchmark:
 
 ```bash
 python -m ilc.executable.benchmark \
-  --workload add_chain \
+  --workload add_chain_v2 \
   --provider plaintext \
   --repeat 3 \
   --output-format json
@@ -309,54 +308,79 @@ python -m ilc.executable.benchmark \
 ```
 
 `--repeat 1` is a smoke-test setting. Use a larger repeat count for reported
-benchmark numbers so setup/runtime noise is averaged. The default CKKS config
-uses scalar packing, `multiplicative_depth=5`, and `scaling_technique="openfhe-auto"`.
-That records the OpenFHE Python 1.5.x CKKS-RNS behavior validated here: leveled
-execution with OpenFHE-managed rescale/level alignment. To test deeper
-encrypted-selector circuits, construct `CKKSProvider(CKKSConfig(...))` with a
-larger depth budget in Python rather than relying on the CLI defaults.
+benchmark numbers so setup/runtime noise is averaged. The CKKS config uses
+SIMD packing and `scaling_technique="openfhe-auto"`; each fresh benchmark
+process derives a sufficient multiplicative-depth and slot budget for its one
+selected workload.
+This records OpenFHE Python 1.5.x CKKS execution using the provider's standard
+automatic scaling and level-management behavior.
 
-CKKS encrypted-graph benchmark snapshot from local validation on 2026-06-23:
-
-- Python: 3.12.3
-- OpenFHE Python: installed locally; package did not expose `__version__`
-- Provider: `ckks`
-- Benchmark repeat count: 1
-- Output validation: all listed workloads passed
-- Scope: correctness-first scalar-packed CKKS, not optimized SIMD CKKS
-- Representation: `ckks_encrypted_graph_tensor_encoding_v1`
-
-| Workload | Encrypt s | Execute s | Decrypt s | Total s | Max abs error |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `mnist_linear_v1_b1` | 20.4228 | 56.8506 | 0.0754 | 77.3488 | 2.94e-13 |
-
-This snapshot is not comparable to older public-schedule CKKS numbers because
-the executor homomorphically applies encrypted graph selectors and encrypted
-adjacency gates.
-
-Generated JSON benchmark output is written to `benchmark-results/` when
-`--output-path` is used. That directory is intentionally ignored by Git; copy
-or archive reviewed result files separately when preparing paper artifacts.
+Generated JSON benchmark output is written to the requested `--output-path`.
 
 The ILC provider uses only public `ILCServer`, `ILCClient`, TinyChain
 execution, and WASM-install surfaces. Live ILC execution requires server
 credentials and local WASM runtime prerequisites. In CI, the live executable
 benchmark smoke runs only when the live-smoke gate is enabled.
 
-The ILC tensor provider is a live integration adapter over the canonical
-deployed ILC route contract. ILC executable-program encryption now constructs
-the same `EncryptedGraphProgram[ILCEncryptedTensor]` artifact as CKKS, using
-the existing shaped `/chart/encrypt` route for graph tensors. ILC encrypted
-execution is fail-closed until `ILCClient` supports the local witness-free
-encrypted selector-scaling primitive required by the shared encrypted-selector
-interpreter; this avoids falling back to plaintext-graph execution for an
-executable-encryption claim. The planned ILC execution path remains entirely
-client-side: execute the shared encrypted graph over encrypted program tensors
-and encrypted data using `ILCClient` homomorphic operations, then decrypt final
-outputs with the existing shaped `/chart/decrypt` route. It requires no
-additional Rust backend or server API changes. The benchmark snapshot above
-records CKKS numbers only. Add separate ILC benchmark results when a specific
-deployed ILC implementation is being evaluated.
+The deployment supplies the validated offline configuration through
+`ILC_OFFLINE_CONFIG_JSON`. Its contents are intentionally opaque to the public
+client and are not included in benchmark reports.
+
+Select the experimental mode for fully offline local evaluation:
+
+```python
+from ilc import ILCMode
+from ilc.executable.providers.ilc import ILCConfig, ILCProvider
+
+provider = ILCProvider.from_environment(
+    ILCConfig(
+        mode=ILCMode.OFFLINE,
+        allow_experimental=True,
+    )
+)
+```
+
+For a reportable adapter comparison, install OpenFHE, configure the live ILC
+environment, commit the exact code to measure, and use the matched protocol.
+It creates fresh workload-specific processes, randomizes provider order, pins
+threading and CPU affinity, retains every raw sample, validates all receipts,
+and produces bootstrap confidence intervals.
+
+```bash
+python -m ilc.executable.benchmark \
+  --matched --acknowledge-adapter-scope \
+  --provider ilc --provider ckks \
+  --workload add_chain_v2 \
+  --workload mul_chain \
+  --workload gemm_chain_small \
+  --workload mnist_linear_v1_b1 \
+  --workload mnist_linear_v1_b16 \
+  --process-blocks 1 --repeat 1 \
+  --matched-wall-clock-seconds 3300 \
+  --output-path benchmark-results/matched-<commit-sha>
+```
+
+The CLI rejects dirty tracked worktrees, reused output directories, missing or
+invalid receipts, mismatched profiles/fidelity/capacity, and environment drift.
+See `BENCHMARK_RESULTS.md` for the frozen protocol and claim boundary.
+
+ILC encryption crosses the trusted-server route while CKKS encryption runs in
+the local OpenFHE process. End-to-end encryption time therefore includes ILC
+request handling and protocol encoding. Benchmark receipts identify each
+provider's encryption boundary and make `comparison_scope` explicit so report
+tooling cannot silently substitute lifecycle latency for execution latency.
+
+The default ILC mode remains the production configuration. The experimental
+offline mode supports local add, multiply, and approximate rank-2/rank-3
+batched GEMM, but has **no IND-CPA claim**. The selected encryption setting does
+not change this mode-level limitation.
+
+The ILC tensor provider is a live integration adapter over the canonical route
+contract. It encrypts the adjacency tensor and nonce inputs through ordinary
+trusted-server tensor routes and evaluates the resulting program locally.
+Benchmark reports identify graph dimensions and interpreter work separately
+from logical circuit work and always label this mode
+`experimental; no IND-CPA claim`.
 
 ## Maintenance
 

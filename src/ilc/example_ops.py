@@ -122,18 +122,18 @@ def evaluate_abc(
     public_context = _public_context()
     add_ab = _resolve(
         client.add(
-            public_context=public_context,
-            lhs_ciphertext=_ciphertext(a),
-            rhs_ciphertext=_ciphertext(b),
+            context=public_context,
+            lhs=_ciphertext(a),
+            rhs=_ciphertext(b),
         )
     )
     add_neg_c = _resolve(
         client.add(
-            public_context=public_context,
-            lhs_ciphertext=add_ab["ciphertext"]
+            context=public_context,
+            lhs=add_ab["ciphertext"]
             if isinstance(add_ab, Mapping) and "ciphertext" in add_ab
             else _raise_unexpected_add(add_ab),
-            rhs_ciphertext=_ciphertext(-c),
+            rhs=_ciphertext(-c),
         )
     )
 
